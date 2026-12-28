@@ -70,7 +70,7 @@ static int sd_dir(const char* path)
 
 static int sd_sync_dir(const char* dir)
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
     int fd = open(dir, O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "[cellSaveData] open directory '%s' failed (errno=%d)\n", dir, errno);

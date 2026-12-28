@@ -336,3 +336,21 @@
   - **Pipeline cache keying**: our older `rsxcore` bucketed `VPFPEntry` by guest `fp_addr` and compared it, while the current reference D3 backend keys by fragment **code hash** and not address (its comment: moving/ring-uploaded shader programs otherwise make every draw miss). Ported this to `rsxc_fp.inc` (bucket `ucode_hash`, removed `fp_addr` equality) and updated `rsxc_state.inc` comment. `fp_addr` remains stored for diagnostics and per-draw constant lookup.
 - Diagnostic env now on SD `settings.txt` (637 B): `HASHDBG=1`, `PSOMISSDBG=1`, `PERF=1` (plus original settings; backups `settings.txt.diag1`, `settings.txt.old`; stray `settings_diag.txt` from the bad upload remains).
 - Build: NRO **225,065,157 B**, valid NRO0, SHA-256 `65DBBCEDD159EE645821F24C80D1E1F17399D25CB317CA09E42F20905C1CD5CC`; installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS. Next run's PERF lines will show PSO calls/misses and VS compiles; if pipelines still inflate, the remaining cause is vertex-shader `vs_idx/vs_hash` churn.
+
+## Session 24 — 2026-12-28 (Local Git baseline, Start-Game FIFO-park freeze + SaveData + ~125 MiB RAM fixes)
+
+- **Local Git repository initialized with baseline commit**: Committed all 2,289 clean source/doc/tool/third_party files as root commit `febdcc7` on `main`, passing `.git/hooks/pre-commit` with zero forbidden/lifted/game assets tracked.
+- **Pulled & triaged the Session 23 hardware log** (`239,468 B`, run `23:47:55`):
+  - **No crash** (`archive_native.cpp` `ps3_switch_vm_commit_range` fix worked).
+  - **Pipeline churn SOLVED**: `rsxc_fp.inc` `ucode_hash` keying dropped pipelines from 32,768 → **63** (104 shaders, 0 PSO misses in steady state), hitting **~60 FPS** on Title/Menu and **~30 FPS** during Bink movies!
+  - **Exact root causes of the "Start Game" freeze & memory/save errors found**:
+    1. **Self-JUMP FIFO park freeze (`[FIFOSTEP] io=001F82D8 w=201F82D8` loop after loading `BG00_CHC_10_MAP.XXX`)**: `src/game_boot.cpp` was missing `SPURS_JC_SYNC=1`. Without it, UE3's `ShaderPatching` SPURS job chain ran asynchronously (`RunJobChain while a walk is in progress -- queued a re-walk`), its 21 job descriptors were overwritten before the worker ran, and the RSX FIFO self-JUMP park at `0x001F82D8` was never cleared.
+    2. **400 MB/5s memory leak + `[switch-thread] pthread_create failed (12)` (`ENOMEM`)**: `src/game_boot.cpp` was also missing `SPURS_JC_DONE_EVENTS=0` (prevents `CellMemoryManager` from treating SPURS job completions as allocation requests), `SPURS_DYNPORT_LOW=1`, `SYS_MEM_OVERFLOW_END=88000000`, and `PS3_LWCOND_POLL_MS=50` (stops 7 idle FIOS threads waking 1000x/s). Added `PS3_SWITCH_STACK_KB=1024` (saves ~45 MiB across 46 threads).
+    3. **SaveData failure (`AutoSave result=0x8002b402`, `open directory failed errno=2`)**: `third_party/ps3recomp/libs/system/save_transaction.inc` `sd_sync_dir()` called `open(dir, O_RDONLY)` on Switch `sdmc:`, which libnx devoptab rejects. Guarded `sd_sync_dir()` with `#if !defined(_WIN32) && !defined(__SWITCH__)`.
+    4. **~80 MiB GPU/BSS RAM reclaimed**: Lowered `src/gpu/gpu_dk.c` `MAX_PIPELINES` 262144→16384 (-47 MiB `.bss`), `MAX_SHADERS` 16384→8192, `CODE_SIZE` 64→32 MiB (-32 MiB GPU RAM).
+- Added reusable MTP deployer `tools/deploy_mtp.ps1` (WinRT delete + Shell CopyHere + SHA-256 readback verify; never touches `gamedata/` or `game/`).
+- **Verified builds & MTP deploy**:
+  - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (21.94 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`, SHA-256 `3F8443087DD2DAC9AF89A00997E676E69043DB0C7FF4379C5749DE0AE0648EFE`, `.tbss` `0x2548` (9.32 KiB), `.bss` `0x384a8f8` (56.29 MiB — down ~48 MiB).
+  - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
+  - Deployed `drakengard_nx.nro` + clean `settings.txt` (`HASHDBG`/`PSOMISSDBG` removed, `PERF=1` kept) via `tools/deploy_mtp.ps1` and verified SHA-256 readback on Switch SD.
+- **Note on Gameplay Movies**: Only 4 startup movies (`STARTLOAD.BIK`, `STARTLOAD_FR.BIK`, `UE3_LOGO.BIK`, `D3_OPN_TEST.BIK`) are currently on SD; if Chapter 0 tries to open `M0010_E0010.BIK` (483.8 MiB) after `BG00_CHC_10_MAP.XXX`, copy it via MTP next.

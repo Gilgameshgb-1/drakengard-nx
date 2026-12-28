@@ -50,9 +50,9 @@
 #define MAX_TEXTURES   16384u
 #define MAX_VIEWS      32768u
 #define MAX_SAMPLERS   2048u
-#define MAX_SHADERS    16384u
+#define MAX_SHADERS    8192u
 #define MAX_LAYOUTS    128u
-#define MAX_PIPELINES  262144u
+#define MAX_PIPELINES  16384u
 #define MAX_QPOOLS     32u
 #define MAX_HEAPS      512u
 #define MAX_TPOOLS     32u
@@ -66,7 +66,7 @@
                                     * SRV: `[D3D12] SRV heap creation failed` and a black image. */
 #define SAMPLER_DESCS  4096u       /* the sampler handle's 12 bits */
 #define CHUNK          (32u << 20)
-#define CODE_SIZE      (64u << 20)   /* 64 MiB Maxwell DKSH code heap; UE3's validated corpus is ~10 MiB */
+#define CODE_SIZE      (32u << 20)   /* 32 MiB Maxwell DKSH code heap; UE3's validated corpus is ~10.2 MiB */
 #define CMD_MEM        (1u << 20)
 #define PUSH_UBO       256u        /* a CONST32 slot's uniform buffer */
 #define FREES          4096u

@@ -169,6 +169,23 @@ void set_default_env()
     setd("PPU_QOS_INTERACTIVE", "CDevSd");
     setd("SPU_QOS_INTERACTIVE", "1");
     setd("DOD3_MSDSP_FAST", "1");
+    /* Critical dod3-recomp SPURS / memory / scheduling defaults:
+     * - SPURS_JC_SYNC=1: ShaderPatching job chain must run synchronously inside
+     *   RunJobChain, otherwise its 21 job descriptors are overwritten before the
+     *   async worker runs and the RSX FIFO self-JUMP park is never cleared.
+     * - SPURS_JC_DONE_EVENTS=0: prevents CellMemoryManager's attached lv2 queue
+     *   from treating job-chain completions as alloc requests (~400 MB/5s leak).
+     * - SPURS_DYNPORT_LOW=1: hands SPU port 1 to memory-manager tasks.
+     * - SYS_MEM_OVERFLOW_END=88000000: stage loading peaks at ~514 MB.
+     * - PS3_LWCOND_POLL_MS=50: avoids 7 idle FIOS threads waking 1000x/sec.
+     * - PS3_SWITCH_STACK_KB=1024: 1 MiB default thread stack (~45 MiB saved
+     *   across 46 threads, avoiding pthread_create ENOMEM while safe for SPU). */
+    setd("SPURS_JC_SYNC", "1");
+    setd("SPURS_JC_DONE_EVENTS", "0");
+    setd("SPURS_DYNPORT_LOW", "1");
+    setd("SYS_MEM_OVERFLOW_END", "88000000");
+    setd("PS3_LWCOND_POLL_MS", "50");
+    setd("PS3_SWITCH_STACK_KB", "1024");
     /* Reference console settings for this title's SPURS tasksets:
      * the PhysX taskset runs at most maxContention tasks at once, and the
      * runtime must not treat image 22 as You Don't Know Jack's cri task. */
