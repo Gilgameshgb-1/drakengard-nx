@@ -1,0 +1,66 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "nx-release",
+      "displayName": "Nintendo Switch (devkitA64) - Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/nx-release",
+      "toolchainFile": "${sourceDir}/cmake/switch-devkitA64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "nx-debug",
+      "displayName": "Nintendo Switch (devkitA64) - Debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/nx-debug",
+      "toolchainFile": "${sourceDir}/cmake/switch-devkitA64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "pc-release",
+      "displayName": "Host PC Validation - Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/pc-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "pc-debug",
+      "displayName": "Host PC Validation - Debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/pc-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "nx-release",
+      "configurePreset": "nx-release"
+    },
+    {
+      "name": "nx-debug",
+      "configurePreset": "nx-debug"
+    },
+    {
+      "name": "pc-release",
+      "configurePreset": "pc-release"
+    },
+    {
+      "name": "pc-debug",
+      "configurePreset": "pc-debug"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+/*
+ * dod3_hook_wrappers.cpp -- bring-up wrappers for the three PPU functions the
+ * lifter hooks out (--hook 0x000C1E50 / 0x00EE7728 / 0x00272E58):
+ *   func_000C1E50  UObject::CollectGarbage
+ *   func_00EE7728  FArchiveRealtimeGC reachability pass
+ *   func_00272E58  float-heavy collision test
+ *
+ * dod3-recomp provides native optimized implementations for these in
+ * refs/dod3-recomp/src/{patches/gc.cpp, patches/gc_native.cpp,
+ * patches/collision_native.cpp, cpu/hot.cpp}. That port is M5 work; until
+ * then the hooked symbols simply run the lifted bodies (func_*_lifted), so
+ * the game keeps its exact translated behavior.
+ */
+#include "cpu/ppu.h"
+
+void func_000C1E50(ppu_context* ctx);
+void func_000C1E50_lifted(ppu_context* ctx);
+void func_00EE7728(ppu_context* ctx);
+void func_00EE7728_lifted(ppu_context* ctx);
+void func_00272E58(ppu_context* ctx);
+void func_00272E58_lifted(ppu_context* ctx);
+
+void func_000C1E50(ppu_context* ctx) { func_000C1E50_lifted(ctx); }
+void func_00EE7728(ppu_context* ctx) { func_00EE7728_lifted(ctx); }
+void func_00272E58(ppu_context* ctx) { func_00272E58_lifted(ctx); }

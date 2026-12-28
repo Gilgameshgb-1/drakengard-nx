@@ -1,0 +1,338 @@
+# `drakengard-nx` — Project Log
+
+---
+
+## Session 1 — 2026-12-28: Phase 1 Bootstrap, Audit, Harness & Gap Analysis (M0 Complete)
+
+### 1. Workspace & Guardrails
+- Initialized Git repository at `D:\drakengard-nx` with skeleton layout: `src/{platform,hos,gpu,game,audio,input}`, `third_party/`, `cmake/`, `tools/`, `docs/`, plus `.gitignore`d `game_files/`, `refs/`, `logs/`, `build*/`.
+- Installed `.gitignore` and `.git/hooks/pre-commit` blocking `game_files/`, `refs/`, `logs/`, `build*/`, stray root PS3 dumps, PS3 binaries/archives (`.iso`, `.pkg`, `.bin`, `.elf`, `.self`, `.sprx`, `.cpk`, `.upk`, `.xxx`, `.bik`, etc.), compiled shader/Switch binaries (`.dksh`, `.dxbc`, `.spv`, `.nro`, `.nso`), and statically lifted `ps3recomp` C++ files.
+- Verified `.git/hooks/pre-commit` blocks staged forbidden files (exit code `1` on dummy `.elf` test).
+
+### 2. Reference Repositories Ingested (`refs/`, read-only shallow clones)
+| Local Path | Upstream | Checked-Out Commit |
+|---|---|---|
+| `refs/dod3-recomp` | `https://github.com/soyjxck/dod3-recomp` | `54e13015293760e95e0d9752f70b8897dbfefda2` |
+| `refs/dod3-recomp/ps3recomp` | `https://github.com/soyjxck/ps3recomp` | `0afae3bc6f2b9ad9594a6f180be32b1fba62bf97` |
+| `refs/dod3-recomp/decomp` | `https://github.com/soyjxck/dod3-decomp` | `078d17f2ecc985675cdc30441db2d3f1d977fd66` |
+| `refs/demons-souls-nx` | `https://github.com/liartes/demons-souls-nx` | `d37b08f91d54d3c876064254eb137ed32a69bdc5` |
+| `refs/mgr-nx-deko` | `https://github.com/tuancapoo/mgr-nx-deko` | `d4bc16e72f772ffa4f0cf383a9a2fcced2536954` |
+| `refs/max_nx` | `https://github.com/NaGaa95/max_nx_v2.1.131` | `2292d29f0881e0e004cb60f21eee89a19df9617d` |
+
+### 3. Local Environment & Toolchain Audit (`tools/check_env.ps1`)
+- **Recommended Deterministic Build Path**: Native Windows **CMake (`4.3.0-rc1`) + Ninja (`1.13.1`) + `cmake/switch-devkitA64.cmake`** targeting **`C:\msys64\opt\devkitpro`**.
+  - Note: devkitPro's stock `Switch.cmake` rejects native Windows CMake via `dkp-initialize-path.cmake`; our `cmake/switch-devkitA64.cmake` bypasses that cleanly and materializes an absolute-path `switch.specs` in `${CMAKE_BINARY_DIR}`.
+- **Switch Toolchain (`C:\msys64\opt\devkitpro`) — READY**:
+  - `devkitA64 r31-1` (`aarch64-none-elf-gcc 16.2.0-2`, `binutils 2.47-2`, `newlib 4.6.0`)
+  - `libnx 4.12.0-1`
+  - `deko3d 0.5.0-1` (`libdeko3d.a`, `deko3d.h` / `deko3d.hpp`)
+  - `uam 1.1.0-2`
+  - `switch-tools 1.13.1-1` (`nacptool`, `elf2nro`, `nxlink`, `build_romfs`, etc.)
+  - `switch-cmake 1.6.1-1`, `switch-zlib 1.3.1-1`, `switch-libzstd 1.5.7-1`, `switch-pkg-config 0.28-4`
+- **Other Probed Locations**:
+  - `C:\devkitPro`: Incomplete for Switch (NDS/devkitARM only).
+  - WSL2 `Ubuntu`: Reachable, `/opt/devkitpro` present but NDS/3DS/devkitARM only (no Switch `devkitA64`/`deko3d`/`uam`).
+  - WSL2 `Ubuntu-24.04`: Broken VHDX path (`D:\WSL\Ubuntu-24.04\ext4.vhdx` missing).
+- **Host PC Build Tools**:
+  - `cmake 4.3.0-rc1`, `ninja 1.13.1`, `git 2.52.0`, `Python 3.12.10`, MinGW-W64 `g++ 15.2.0` (`C:\mingw64\bin\g++.exe`).
+  - Missing (optional for future host PC `dod3-recomp` builds): Clang/LLVM, MSVC Build Tools, `vcpkg`, and local Switch emulator CLI (`Ryujinx`/`Eden`). `nxlink.exe` and `curl.exe` are available for hardware deployment.
+
+### 4. Game Files Audit (`tools/verify_game_files.py`)
+- `D:\drakengard-nx\game_files\`: Currently empty (not yet ready for M2 lifting).
+- Detected existing US disc dump sitting at workspace root (`D:\drakengard-nx\Drakengard 3 (USA) (En,Fr)`, untouched & gitignored):
+  - `PARAM.SFO`: `TITLE_ID = BLUS31197`, `TITLE = Drakengard 3`, `APP_VER = 01.00`.
+  - `EBOOT.BIN`: Encrypted PS3 SELF (`SCE\x00`, 10.21 MiB).
+  - Footprint: 8,796 files, 14.51 GiB total, largest single file `M0010_E0010.BIK` (483.82 MiB — 100% FAT32 compliant).
+- **Action needed before M2**: Move disc dump into `game_files\`, place US 1.01 update PKG in `game_files\`, and decrypt 1.01 `EBOOT.BIN` -> `EBOOT.elf` (required by `dod3-recomp` + `decomp/`).
+
+### 5. Harness & Skeleton Build Verification
+- **Switch `.nro` Sanity Build (`tools/build_nx.ps1`)**: **PASSED** (`exit 0`, 1.00 s).
+  - Output: `build/nx-release/drakengard_nx.nro` (**264,389 bytes / 258.19 KiB**, `NRO0` magic **VALID**), linked against `libdeko3d`, `ZLIB`, `libnx`, `m`.
+- **Host PC Validation Build (`tools/build_pc.ps1`)**: **PASSED** (`exit 0`, 5.44 s).
+  - Output: `build/pc-release/drakengard_pc_validate.exe` (94,240 bytes) executed cleanly (`C++202002`).
+- Verified `tools/parse_switch_log.py` on synthetic Switch log and `tools/deploy_sd.ps1 -DryRun` guardrail.
+
+### 6. Architecture & Context Artifacts Created
+- `docs/ARCHITECTURE_GAP_ANALYSIS.md`
+- `docs/MILESTONES.md`
+- `CLAUDE.md` & `AGENTS.md`
+- `PROJECT-LOG.md`
+
+### Next Milestone
+- Awaiting user approval to begin **M1**: Vendor & Switch-patch `ps3recomp` runtime + `src/hos/` + `src/platform/` + `rpmalloc` for AArch64 Switch `.nro`.
+
+---
+
+## Session 2 — 2026-12-28: Milestone M1 Complete (`ps3recomp` Switch Runtime + HOS Platform Layer + `rpmalloc`)
+
+### 1. Vendored & Switch-Patched `third_party/`
+- **`third_party/rpmalloc/`**: Vendored from `refs/demons-souls-nx/third_party/rpmalloc/` (`rpmalloc.c`, `rpmalloc.h`, `LICENSE`, `switch/sys/mman.h`). Built as `drk_rpmalloc` (`RPMALLOC_CONFIGURABLE=1`, `sysconf=nx_rpmalloc_sysconf`).
+- **`third_party/ps3recomp/`**: Vendored core runtime/SDK (`include/`, `runtime/`, `libs/`, `third_party/at3_stub/`, `CMakeLists.txt`) from `refs/dod3-recomp/ps3recomp` (`0afae3b`, 468 clean files, zero forbidden binary extensions), and ported forward all M1 Switch patches from `demons-souls-nx`:
+  - **`runtime/platform/nx_sync.h` + `win32_compat.h`**: Backed `SRWLOCK`, `CRITICAL_SECTION`, and `CONDITION_VARIABLE` on Horizon kernel-native `Mutex`, `RMutex`, and `CondVar`.
+  - **`runtime/syscalls/sys_event.{h,c}`**: Added `EVQ_ADDR_WAIT` (`nx_word_wait`/`nx_word_wake` over `svcWaitForAddress`/`svcSignalToAddress`).
+  - **`runtime/syscalls/sys_timer.c`**: Added `USLEEP_NX` (`USLEEP_NX_MIN=20`, `USLEEP_NX_IDLE=30`) short-circuiting spin/yield loops on Horizon.
+  - **`runtime/platform/switch/switch_fault.S`**: Moved `__libnx_exception_entry` to `.section .text.unlikely.nx_exception_entry` (verified in ELF disassembly at `0x1f74` via direct `b 1f74` from `_start+0x8c`, zero linker veneer).
+  - **`runtime/platform/switch/switch_posix.c`**: Chained `nx_guest_fault()` on data aborts and `nx_crash_exception()` on unhandled exceptions.
+  - **`runtime/platform/switch/switch_thread.c` & `CMakeLists.txt`**: Wired `--wrap=pthread_attr_init` (fixing newlib's `PTHREAD_CREATE_DETACHED == 0` double-join bug), `--wrap=virtmemFindStack` (2 MiB aligned stacks), `nx_thread_pointer_set()` (`TPIDR_EL0`) in thread trampoline, and Horizon priority-59 round-robin default.
+  - **`runtime/platform/switch/switch_host.c`**: Switched handheld profile to `0x92220007u` (1600 MHz RAM), raised default stack to 2 MiB (safe for Bink SPU), and bridged `ps3_console_vm_*` to `.nro` `nx_guest` (`svcMapProcessCodeMemory`) with automatic hardware-fault vs emulator detection.
+  - **`runtime/ppu/ppu_vm_fast.h`**: Added `#ifdef PPU_VM_DIRECT` zero-check fast load path.
+
+### 2. Switch HOS & Platform Layer (`src/hos/`, `src/platform/`)
+- **`src/hos/`**: `hos_compat.h` (`#if defined(__SWITCH__) && !defined(__ASSEMBLER__)`), `hos_compat.c` (`--wrap=clock_gettime` supporting `CLOCK_THREAD_CPUTIME_ID`, `--wrap=setvbuf` upgrading `_IONBF` log streams to `_IOLBF`).
+- **`src/platform/`**: Clean *Drakengard 3*-branded implementations (all *Demon's Souls* symbols stripped):
+  - `nx_paths.h`, `nx_log.{h,c}` (1 MiB async ring buffer -> `SD_LOG/drakengard_log.txt` + `nxlink`), `nx_crash.{h,c}` (lock-free `sdmc` `FsFileSystem` dumper + AArch64 FP stack walk + `--wrap=abort`/`--wrap=__assert_func`), `nx_system.{h,c}` (Applet vs Application + 4-core Sphaira detection + `0x92220007` APM Boost-RAM clocks + `nx_system_room`), `nx_guest.{h,c}` (4 GiB `svcMapProcessCodeMemory` window + `DRK_BIGPAGES=1` 2 MiB huge-page pairing), `nx_sync.c` (`Mutex`/`CondVar`/`RMutex`, `svcWaitForAddress`/`svcSignalToAddress`, `nx_thread_pointer_set`), `nx_place.{h,c}` (*Drakengard 3* 4-core thread placement), `nx_vfs.{h,c}` (SD VFS + M2 game-files check stub), `nx_settings.{h,c}` (`settings.txt`), `nx_thread_alloc.{h,cpp}` (`rpmalloc` arena + C++ `operator new/delete`), `nx_tls_probe.c` (`-mtp=tpidr_el0`), `nx_runtime_probe.cpp` (isolated from `<switch.h>` to avoid libnx `u128`/`s128` vs `ps3types.h` clash).
+
+### 3. Build & Binary Verification
+- **`tools/build_nx.ps1`**: **PASSED** (`exit 0`, 3.31 s).
+  - Output: `build/nx-release/drakengard_nx.nro` (**641,221 bytes / 626.19 KiB**, `NRO0` magic **VALID**).
+  - Disassembly confirmed: direct `b 1f74 <__libnx_exception_entry>` (no veneer), `nx_tls_probe_get` emits `mrs x0, tpidr_el0` (`-mtp=tpidr_el0`), and all wrapped/native symbols (`__wrap_pthread_attr_init`, `__wrap_virtmemFindStack`, `nx_srw_lock`, `nx_word_wait`, `nx_word_wake`, `nx_guest_open`, `nx_guest_fault`, `rpmalloc_initialize_config`, `sys_event_queue_receive`, `sys_timer_usleep`) are linked.
+- **`tools/build_pc.ps1`**: **PASSED** (`exit 0`, 0.22 s, `drakengard_pc_validate.exe`).
+
+### 4. Technical Findings & Deferred M2 Stubs
+- Kept strict header firewall between `<switch.h>` TUs and `<ps3emu/ps3types.h>` TUs because libnx defines `u128`/`s128` as `__uint128_t`/`__int128_t` while `ps3types.h` defines them as a union.
+- Deferred to **M2**: `runtime/ppu/{ppu_loader.cpp,ppu_hle.cpp,ppu_fs.cpp,ppu_sysprx.cpp}` (currently satisfied by `runtime/host/host_stubs.c` + `vm_base` / `vm_*_slow` stubs in `nx_runtime_probe.cpp`), generated HLE NID table (`gen_hle_nids.py`), lifted 1.01 PPU/SPU chunks, `dod3-decomp` native bodies, and Drakengard 3 hooks (`mods.cpp`, `hle.cpp`, `edgezlib.cpp`, `archive_native.cpp`, `mp3_native.c`, `msdsp_hooks.c`).
+- Deferred to **M3**: `deko3D` RSX backend (`libs/video/{gpu,rsxcore}` + `src/gpu/`) and on-console `uam` + `glslang` + `SPIRV-Cross` shader compiler.
+
+---
+
+## Session 3 — 2026-12-28 (Milestone M2 Complete — PPU/HLE Runtime, `dod3-decomp` AArch64 NEON, `src/game/` Hooks & Local Lifting Pipeline)
+
+### 1. `ps3recomp` PPU/HLE Runtime & Build-Time HLE NID Table
+- Vendored `third_party/ps3recomp/tools/` (`gen_hle_nids.py`, `nid_database.py`, `ppu_loader.py`, `ppu_lifter.py`, `spu_lifter.py`, `build_spu_workloads.py`, etc.).
+- Replaced M1 `host_stubs.c` and temporary `vm_*_slow` stubs with real `third_party/ps3recomp/runtime/ppu/{ppu_loader.cpp,ppu_hle.cpp,ppu_fs.cpp,ppu_sysprx.cpp}` + build-time `gen_hle_nids.py --all` (**1,253 NID handlers from 93 modules** generated into `build/nx-release/gen/ppu_hle_nids.cpp`) linked via an `OBJECT` library (`drk_ppu_runtime`) so strong `ppu_hle_register_all` overrides `ppu_hle.cpp`'s weak fallback.
+- Kept RSX/GPU strictly stubbed/headless (`PS3RECOMP_CONSOLE_VULKAN=OFF`; `deko3D` RSX reserved for M3).
+
+### 2. Vendored & Switch-Hardened `third_party/dod3-decomp/` (`-DDOD3_DECOMP=ON`)
+- Vendored `refs/dod3-recomp/decomp/` (778 `src/fn/*.cpp` files: 772 `state=done` covering **799 native functions**, 6/7 `state=wip` excluded cleanly at build time).
+- **Eliminated `.tbss` overflow** (240+ KiB -> **4.84 KiB**):
+  - `third_party/dod3-decomp/src/d3/pixel_program.h` (128 KiB), `pixel_program_check.h` (64 KiB), `src/game/cpu/decomp.cpp` (8 KiB), and `third_party/ps3recomp/runtime/spu/spu_channels.c` (`t_dcache` 24 KiB + `t_lookup_memo` 12 KiB) moved from static TLS `.tbss` arrays to lazy heap-allocated per-thread pointers on Switch.
+- **Stripped all 778 dead `MemOverlay` instantiations**: Wrapped `template void d3_*<MemOverlay>(ppu_context*);` behind `#if defined(DOD3_DECOMP_CHECK) && DOD3_DECOMP_CHECK` and updated `third_party/dod3-decomp/tools/gen.py` (`--no-check` + `D3_GEN_OUT` support).
+- **Implemented AArch64 NEON (`<arm_neon.h>`)**: Added native NEON paths in `v4.h`, `util_counter.h`, `particle.h` (`D3P_NEON`), `pixel_program.h`, and `00725AB8_UpdateBoundingBox.cpp` (plus fixed `.f[i]` accessors in `mesh_emitter.h`, `0079C860_ColorOverLifeUpdate.cpp`, `007079E0_SpriteVertices.cpp`).
+- Added bit-exact SIMD-vs-scalar parity harness (`src/game/simd_parity.{h,eval.inc,simd.cpp,scalar.cpp}`) running on both Host PC (`x86_fma`) and Switch (`aarch64_neon`).
+
+### 3. *Drakengard 3* Game Hooks (`src/game/`) & Local Lifting Pipeline (`tools/lift_dod3.py`)
+- Ported desktop-free game hooks into `src/game/`: `hle.cpp` (`cellFsGetFreeSize("/dev_hdd1")` -> 0 MiB cache, `vm_base`, `dod3_gc_epoch`, weak `dod3_keep_post_dec` & SPU overlay fallbacks), `mods.{h,cpp}` (`serve_install` Switch SD layout + mod overlay), `edgezlib.cpp`, `archive_native.cpp`, `util.{h,cpp}`, `cpu/{eboot.h,ppu.h,cycles.h,decomp.h,decomp_overlay.h,spu_check.h,decomp.cpp}`, and `apu/{mp3dec.h,mp3dec_tables.h,mp3dec.c,mp3_standin.h,mp3_native.c,msdsp_hooks.c}`.
+- Created `tools/lift_dod3.py` (validates US 1.01 decrypted `EBOOT.elf` -> lifts PPU, `dod3-decomp` hooks, and SPU into strictly gitignored `build/lifted/`) and `tools/gen_synth_lifted.py` (auto-generates synthetic lifted entry stubs + real `hooks.cpp` into `build/*/gen/synth_lifted/` when `build/lifted/` is absent).
+- Refined `.gitignore` and `.git/hooks/pre-commit` so hand-written `src/game/cpu/eboot.h`, `spu_lifted_thread.c`, and `spu_lifted_fallback.c` are not falsely ignored/blocked while keeping all proprietary PS3 assets and generated/lifted files strictly blocked.
+
+### 4. Build, Parity & ELF Audit Verification
+- **`tools/build_nx.ps1`**: **PASSED** (`exit 0`).
+  - Output: `build/nx-release/drakengard_nx.nro` (**3,401,925 bytes / 3.24 MiB**, `NRO0` magic **VALID**).
+  - **ELF Section Breakdown** (`aarch64-none-elf-readelf -SW build/nx-release/drakengard_nx.elf`):
+    - `.text`: `0x2741d8` (2,572,760 B / 2.45 MiB)
+    - `.rodata`: `0x040980` (264,576 B / 258.4 KiB)
+    - `.data.rel.ro`: `0x011490` (70,800 B / 69.1 KiB)
+    - `.data`: `0x024b50` (150,352 B / 146.8 KiB)
+    - `.tdata`: `0x000038` (56 B)
+    - `.tbss`: **`0x001358` (4,952 B / 4.84 KiB)** — 98% reduction vs pre-fix 240+ KiB!
+    - `.bss`: `0x236b5b8` (37,139,896 B / 35.42 MiB)
+  - **Veneer Check**: `_start+0x8c: b 25b0 <__libnx_exception_entry>`, **0 veneers** in the entire ELF.
+  - **Symbol & NEON Audit**: `d3_*<MemDirect>` = **854**, `d3_*<MemOverlay>` = **0**; confirmed real AArch64 NEON instructions (`fmla`, `rev32`, `fsqrt`, `fcmge`, `bsl`) emitted inside `dod3-decomp` functions.
+- **`tools/build_pc.ps1`**: **PASSED** (`exit 0`, `drakengard_pc_validate.exe`, `simd_parity=x86_fma PASS`).
+- **`git status`**: Clean (zero lifted C++, zero game assets, zero build artifacts tracked).
+
+---
+
+## Session 4 — 2026-12-28 (Milestone M3 Complete — `deko3D` RSX Backend, UE3 Gaps & `uam` Shader Pipeline)
+
+### 1. Completed the M3 Link & Runtime Integration
+- Fixed `src/gpu/drk_m3_probe.cpp` to report the active route with `rsx_out_renderer()` (was the nonexistent `rsx_out_route_name`); all other M3 GPU objects (`gpu_dk.c`, `rsxc_dk.c`, `gpu_dk_sc.cpp`, `dk_store.c`, `dk_ps_memo.c`, `dk_shader_list.c`, `drk_gpu_glue.c`) compiled unchanged.
+- Resolved the remaining M3 link gaps caused by the newer RSX core expecting the store-card runtime:
+  - Defined `struct vm_pages_t g_vm_pages` (+ constructor initializing `epoch = 1` and the null-page `ask` bytes) and `vm_card_mark_range_ext` in `third_party/ps3recomp/runtime/spu/spu_channels.c`.
+  - Added `u32 g_rsx_draw_watch_count` to `libs/video/rsx_commands.c`; added `char g_rcap_live_name[32]` and corrected `g_rcap_live_arm` to `volatile long` in `libs/video/cellGcmSys.c`.
+  - Added Switch-only glue (`src/gpu/drk_gpu_glue.c`): `int g_dk_trace_armed` and an `nx_notice_draw()` stub returning 0 (screen notice disabled); removed the duplicate `nx_addr_wait`/`nx_addr_wake_all` now owned by `src/platform/nx_sync.c`.
+- Integrated store cards end-to-end so the RSX texture cache sees PPU/SPU/FS writes: `vm_card_mark_range` added to `ppu_memory.h`'s `VM_WRITE_COH`, `ppu_loader.cpp`'s `VM_WRITE_COH`, both `ppu_vm_fast.h` lifted-direct store paths (PPU_VM_DIRECT and table path), SPU PUT fast/main paths (`spu_dma.h`), `vm_watch_hooks.h`'s `vm_note_write`, and `ppu_fs.cpp`'s `fs_io_with_offset` read path.
+- Eliminated the `.tbss` regression: `t_sc_msg` in `rsxcore/rsxc_shadercache.inc` was 8 KiB per TU x 2 TUs -> reduced to 2 KiB (compiler messages still fit), bringing `.tbss` from 21,640 B to **9,352 B (9.13 KiB)**.
+
+### 2. Offline UE3 Shader Validation (`tools/validate_dod3_shaders.py`)
+- Fixed Python 3.12 f-string backslash syntax in the DXBC->HLSL reconstructor (`ftoi`/`ftou`/`itof`/`utof`).
+- Added `d3dcompiler` / `d3dcompiler_47` link to the host `drk_shader_pipe_host` target (MinGW needed it for `D3DCompile`/`D3DCreateBlob`).
+- Fixed the DXBC disassembly parser for `[precise]`-annotated typed-resource ops (`sample_indexable [precise](texture2d)...`) and `_uint` return-type suffixes (`resinfo_indexable ..._uint r0.xy`).
+- **Final sweep: 1,786/1,786 pass (100.00%)** — 191/191 vertex, 1,593/1,593 fragment, 2/2 override HLSL — **10.19 MiB** Maxwell DKSH compiled in **49.4 s** via glslang + SPIRV-Tools + SPIRV-Cross + `uam 1.1.0`. Report: `logs/shader_validation_report.json`.
+- Validated the M3 probe's own UE3 VS + MRT PS HLSL offline through the host mirror pipe + uam: VS 768 B and PS 1,024 B DKSH, both valid `DKSH` magic.
+
+### 3. Build & ELF Audit Verification
+- **`tools/build_nx.ps1`**: **PASSED** (`exit 0`, 99.4 s full relink after store-card edits) — `build/nx-release/drakengard_nx.nro`, **14,747,845 bytes (14,402.19 KiB / 14.19 MiB)**, `NRO0` magic VALID, SHA-256 `B08B16036F69B47640962371EEDDC8B3B2B8F1E5DA1F78DC748A640AD086F227`.
+- **ELF Sections** (`aarch64-none-elf-readelf -SW build/nx-release/drakengard_nx.elf`):
+  - `.text`: `0xabf898` (11,270,296 B / 10.75 MiB)
+  - `.rodata`: `0x1db100` (1,945,856 B / 1.86 MiB)
+  - `.data.rel.ro`: `0x3c9d8` (248,280 B)
+  - `.data`: `0x2a9f0` (174,576 B / 170.5 KiB)
+  - `.tdata`: `0x40` (64 B)
+  - `.tbss`: **`0x2488` (9,352 B / 9.13 KiB)** — below the 16 KiB gate
+  - `.bss`: `0x3412f38` (54,603,576 B / 52.07 MiB)
+- **Veneer Check**: `_start+0x8c: b 1fcc <__libnx_exception_entry>` — direct branch, **0 veneers**.
+- **`tools/build_pc.ps1`**: **PASSED** (`exit 0`, `drakengard_pc_validate.exe`, `simd_parity=x86_fma PASS`).
+- **`git status`**: Clean (game assets, `refs/`, `logs/`, `build*/`, `game_files/`, lift outputs and compiled shader artifacts all ignored; only source/docs/tools/third_party untracked).
+
+### 4. Remaining for M3 Hardware Exit Gate
+- Install `build/nx-release/drakengard_nx.nro` on the Switch and confirm the synthetic `deko3D` probe (teal frame, deko3D init PASS, uam VS/PS PASS, 22-method RSX cmdbuf PASS) presents until `+`.
+- For the real game: place the decrypted US 1.01 `EBOOT_101.ELF` in `game_files/`, run `python tools\lift_dod3.py` then `.\tools\build_nx.ps1 -Reconfigure`, and verify splash -> Title Screen on hardware.
+- The on-console first-boot shader-cache "progress screen" remains minimal: `drk_shader_cache_warmup_check()` ensures `shader_cache/dk/` and logs the list hash; with no offline recipe dump present the cache warms on demand into `shaders.pak`.
+
+### 5. SD Transfer Package (2026-12-28)
+- Assembled `out/product/switch/drakengard-nx/` (gitignored) as a drag-and-drop SD package: `drakengard_nx.nro` (14,747,845 B, SHA-256 `B08B1603...86F227`), `settings.txt` (defaults + `DRK_THREAD_ALLOC_MB=160`), `README-M3.txt`, and `game/PS3_GAME` (8,795 files) + `game/PS3_DISC.SFB` hardlinked from `game_files/` (14.51 GiB, 0 failures; NTFS hardlinks, no extra disk use on D:).
+- `out/product/drakengard-nx-m3-probe.zip` (6,654,164 B, 3 app files only, no game data), `out/product/manifest.json`, `out/product/README-M3.txt`.
+- This is the M3 synthetic bring-up probe build; the real game still needs the decrypted US 1.01 `EBOOT_101.ELF` in `game_files/`.
+
+## Session 5 — 2026-12-28 (M3 hardware test: black screen root-cause & fix)
+
+- First on-hardware run of the M3 probe (build 14,747,845 B) showed a black screen.
+- Root cause found in `src/gpu/drk_m3_probe.cpp` / rsxcore: the probe only submitted `NV4097_CLEAR_SURFACE` with mask 0xF3 (colour+depth+stencil). rsxcore records the depth/stencil clear and `rc_backend_present` (rsxc_api.inc) computes `has_display = 0` for a clears-only batch, so `s_present_this_frame = 0` and `render_frame()` never calls `swap_present()` — the swapchain image is never shown.
+- Fix: colour-only clear mask 0xF0 (no clear record; empty batch takes rsxcore's "empty batches still present" path, `render_frame` clears the backbuffer to `s_d3d.clear_color` and swaps). The probe now also presents a BLUE busy frame right after `rsx_out_backend_init`, before on-console glslang/SPIRV-Cross/uam shader compilation (previously black until compilation finished), and presents the final result colour.
+- `src/main.cpp`: added an on-screen libnx text console with stage messages (`[1/5]`..`[4/5]`), an explicit applet-mode refusal message (previously only logged), stdout capture for rsxcore/gpu_dk printf into SD_LOG (after leaving the console), and a console error screen ("M3 GPU probe FAILED") when the backend/shader probe fails.
+- Rebuilt: `build_nx.ps1` exit 0 — **14,768,325 B (14,422.19 KiB)**, valid `NRO0`, SHA-256 `34D747864DD97CA2BD011918494E99EAEEF5C4CFB80E032CB1131276D3BC7640`; `.tbss` 9,352 B, `_start+0x8c: b 1fcc <__libnx_exception_entry>` (0 veneers); `build_pc.ps1` PASS (`simd_parity=x86_fma`).
+- SD package refreshed (`out/product/`, rev 2): new NRO + README, zip `drakengard-nx-m3-probe.zip` (6,662,233 B, SHA-256 `DDBED8027F781B8EFE3A2C01553619515B59503E553624FA009F29C1B8AF4B73`), manifest updated. Hardware retest pending.
+
+## Session 6 — 2026-12-28 (Switch MTP install, hardware log pulled, NEON parity bug found)
+
+- Switch connected via MTP ("Nintendo Switch" → SD Card); installed builds directly (no SD removal). Shell CopyHere must be issued from Windows PowerShell 5.1 and given time; WinRT reads/renames/deletes verified hashes by readback.
+- Pulled the first hardware log (old M3 build `B08B1603…`): title-takeover/application mode OK (firmware 22.0.0 Atmosphere, 3 cores standard), M2 probes PASS except `[simd_parity] MISMATCH between backend=2 and scalar reference!` → `probe[neon_parity]: FAIL`; `deko3d_rsx_init` PASS, `uam:ue3_test_vs` PASS (768 B DKSH), `uam:ue3_test_ps` PASS (768 B DKSH), `rsx_ue3_cmdbuf` PASS. Loop ran with `CLEAR_SURFACE mask=0xF3` every frame — confirming the never-presented clears-only batch bug (fixed rev 2).
+- Installed rev 2 (present fix + on-screen text console diagnostics) on SD, verified readback SHA-256 `34D74786…`; then built rev 3 with per-field SIMD-parity mismatch diagnostics (`src/game/simd_parity_simd.cpp` prints each differing snapshot field as simd=… scalar=…) and installed it: NRO 14,768,325 B, SHA-256 `B4F475B061958E6C13F2D96DF664A6E6435CC693A9212A7F3ECF0F1703C3B35F`, verified readback on SD. Old NROs/README backups and test files removed from SD.
+- Awaiting one more hardware launch to read the per-field parity mismatch and fix the AArch64 NEON path in `third_party/dod3-decomp/src/d3/{v4.h,particle.h}`.
+
+## Session 7 — 2026-12-28 (Hardware log: rev 3 ran, present fix confirmed; v4_bits NEON fix installed)
+
+- Pulled the 19:37 run log over MTP: rev 3 presented the blue BUSY frame (`present 1`, 353 MB, 3 targets), both uam test shaders PASS (768 B DKSH each), `rsx_ue3_cmdbuf` PASS, and frames kept presenting (present 301/601) — the black screen is fixed. Final colour was crimson because M2 still failed.
+- Per-field parity diagnostics: only `v4_bits_val` mismatched — simd `00000001 00000000 00000001 00000000` vs scalar `00000005 0000000A 0000000F 00000000`. Root cause: GCC 16.2 (devkitA64) mis-folds the NEON `vshrq+vandq+vaddvq_u32` sequence when the argument is a constant (returned lane 0 only).
+- Fix: `third_party/dod3-decomp/src/d3/v4.h` `v4_bits` NEON path rewritten with explicit lane arithmetic; `src/game/simd_parity_eval.inc` now loads the v4_bits test masks through a volatile array so both TUs exercise the runtime instruction path.
+- Rebuilt both: NX exit 0, **14,768,325 B**, SHA-256 `7C51995E49FF720D838B8D7CD280DF241E4EB908842F86DEA8460D208862D3DF`; PC validation PASS (`simd_parity=x86_fma`).
+- Installed rev 4 on the SD via MTP and readback-verified the hash; old NRO deleted. Package/zip/manifest refreshed.
+
+## Session 8 — 2026-12-28 (M3 hardware probe exit gate PASS)
+
+- Pulled the 19:40:41 run log over MTP (rev 4, SD NRO SHA-256 `7C51995E49FF720D838B8D7CD280DF241E4EB908842F86DEA8460D208862D3DF`): `probe[m2_summary]: ALL PASS`, `probe[neon_parity]: PASS (backend=2, expected=2/aarch64_neon)`, `probe[deko3d_rsx_init]: PASS (rc=0, route=deko3d)`, `probe[uam:ue3_test_vs]: PASS (dksh=768 bytes)`, `probe[uam:ue3_test_ps]: PASS (dksh=768 bytes)`, `probe[rsx_ue3_cmdbuf]: PASS (methods=22, mrt_blend=0x2, mrt_mask=0xF0, stencil2=1, bias_mask=0x4, dbounds=1)`, `system: M3 bring-up status m2=PASS m3=PASS`, teal `CLEAR_SURFACE mask=0xF0 color=0xFF10C0A0` frames, `system: exiting M3 bring-up cleanly`; no crash file.
+- M3 hardware probe exit gate satisfied. Remaining for the real game: decrypted US 1.01 `EBOOT_101.ELF` (26,872,424 B, SHA-256 `ed89e80f2336a948…`) -> `python tools\lift_dod3.py` -> `.\tools\build_nx.ps1 -Reconfigure` -> install NRO. The SD already has `switch/drakengard-nx/game/PS3_GAME` (14.51 GiB) and `gamedata/` intact.
+
+## Session 9 — 2026-12-28 (US 1.01 EBOOT obtained from official patch; lift started)
+
+- User's disc copy (`Drakengard 3 (USA) (En,Fr)`, Vimm's Lair) is BLUS31197 v01.00 with encrypted `EBOOT.BIN` — usable as the SD `game/PS3_GAME` tree, but the decomp needs the US 1.01 update executable.
+- Fetched Sony's official 1.01 patch metadata (`BLUS31197-ver.xml`) and package: `game_files/UP0082-BLUS31197_00-DOD3PATCH0000000-A0101-V0101-PE.pkg` (172,287,216 B, content SHA-1 `d71bc929d53703bf6899cb18d6041bcc7ecb5419`).
+- Extracted `USRDIR/EBOOT.BIN` (10,210,880 B NPDRM SELF, key revision 0x1C, type 8) with `refs/dod3-recomp/ps3recomp/tools/pkg_extract.py` into gitignored `build/ps3_patch_extract/`.
+- No RPCS3/dod3.exe/host zlib dev on the PC; ported `refs/dod3-recomp/src/install/self.cpp` to a .NET AES+ZLibStream helper (`build/ps3_patch_extract/decrypt_self.ps1`) using the reference's built-in 1.01 keys (npdrm_erk/riv, klic_free/klic_key). Result: **`game_files/EBOOT_101.ELF`, 26,872,424 B, SHA-256 `ED89E80F2336A948074C32151D2CADFB6965D174A15D9C067AEEFF97C21E7E6C`** — matches the expected US 1.01 hash.
+- `python tools/verify_game_files.py`: 1.01 Update Patch OK, Decrypted EBOOT.elf OK (8,798 files, 14.70 GiB in game_files).
+- `capstone` installed into gitignored `build/pydeps` (not global); `python tools/lift_dod3.py` started lifting PPU/SPU into `build/lifted/`.
+
+## Session 10 — 2026-12-28 (Lift done + full lifted game links; game boot entry still TODO)
+
+- `python tools/lift_dod3.py` succeeded: `build/lifted/ppu_hooked/ppu_recomp.h` + 14 `ppu_recomp_*.cpp` chunks (~627 MB) + `decomp_gen/hooks.cpp`, SPU images/workloads (127 files, 29.6 MB). `capstone` lives in gitignored `build/pydeps`.
+- First full link failed: the three lifter-hooked functions `func_000C1E50` (GC), `func_00EE7728` (GC reach), `func_00272E58` (collision) were undefined. Added thin wrappers `src/game/cpu/dod3_hook_wrappers.cpp` (run the `_lifted` bodies; native reimplementations remain M5) and included them only when `DRK_HAVE_LIFTED`.
+- Full lifted-game build: compile of the 14 chunks at -O2 with `-Jobs 4` took ~3,750 s (12 jobs thrashed 32 GB RAM). Final build **exit 0**: `build/nx-release/drakengard_nx.nro` = **201,500,869 bytes**, valid `NRO0`, SHA-256 `6132089E1C90451E77804DA12DB3613CFD8547A743B37EFA019E3221729CD016`. ELF: `.text` 0xb743358, `.tbss` 0x2488 (9,352 B), `_start+0x8c: b 2c08 <__libnx_exception_entry>` (0 veneers).
+- Installed the 201.5 MB NRO on the SD via MTP and readback-verified the SHA-256; old rev-4 NRO deleted.
+- **GAP discovered**: `src/main.cpp` is still the M3 probe entry. The lifted code links but the game is not booted — no `ppu_load_elf(EBOOT_101.ELF)` + `ppu_run(entry, 0x0FF00000)` + frame-clock thread (`cellGcmTickVBlank/TickFlip/rsx_process_fifo`, `rsx_out_backend_present`) main exists yet. Launching the installed NRO still shows the teal probe. Next task: port the dod3-recomp console boot path (loader/HLE init/frame clock) to Switch, with EBOOT_101.ELF copied to the SD.
+
+## Session 11 — 2026-12-28 (Game-boot main written & installed)
+
+- Added `src/game_boot.cpp` + `DRK_HAVE_LIFTED` branch in `src/main.cpp`: real boot path — env (`PS3_GAME_PATCH=1`, `GCM_SUBCH1_2D=1`, `GCM_FIFO_NO_RESYNC=1`, `PS3_SWITCH_PRECOMMIT=...`, `RSX_FP_SAT_ALPHA=1a9b74dc1afc2a84`, `RSX_SCALE_MIN=200`, `PPU_QOS_INTERACTIVE=CDevSd`, `SPU_QOS_INTERACTIVE=1`, `DOD3_MSDSP_FAST=1`, etc.), `dod3_vfs_data_root`/`dod3_mods_prepare`, `vm_init`, `ppu_load_elf(sdmc:/switch/drakengard-nx/EBOOT_101.ELF)`, `ppu_recomp_register`, `dod3_decomp_init`, `dod3_archive_native_install`, `ps3_load_prx_modules`, `ppu_hle_init`, `ppu_sysprx_register`, `ppu_fs_register`, `lv2_init_syscalls`, `g_ps3_guest_caller = harness_guest_caller`; deko3D `rsx_out_backend_init(1280,720)` then guest thread `ppu_run(entry, 0x0FF00000)` (pthread 16 MB attr) and main-thread frame clock (cellGcmTickVBlank/TickFlip/take_flip_pending/rsx_process_fifo, rsx_out_backend_present, flip-request-count present, 4 ms poll, `ps3_console_pump`).
+- Built: **201,599,173 bytes**, valid NRO0, SHA-256 `19903AA5D99CEF10980A5975BDF05B70B8E094AA586EE2C348FEF84996BEA65E`; `.tbss` 0x2498 (9,368 B), final `.text` `0xb756738`, veneer direct `b 2c08`; PC validation PASS.
+- Installed on SD via MTP: NRO readback-verified (`19903AA5…BEA65E`), `EBOOT_101.ELF` copied to `sdmc:/switch/drakengard-nx/EBOOT_101.ELF` and readback-verified (`ED89E80F…21E7E6C`, 26,872,424 B); old NRO deleted. Package synced. Hardware launch pending.
+
+## Session 12 — 2026-12-28 (first real game boot: crashes at first draw/present in deko3D)
+
+- Launching the game-boot NRO crashed with the system error dialog. Pulled `SD_LOG/drakengard_log.txt` (15,397 B).
+- **Boot got deep**: EBOOT loaded (2 PT_LOAD, entry OPD 0x0196A410, TLS), HLE NIDs up, cellSysmodule load chain, cellGame BootCheck/ContentPermit, `_cellGcmInitBody` OK, cellVideoOut 1280x720, `cellGcmSetFlipMode`, label/IO mapping, cellGcmSys display buffers/SetPrepareFlip, FlipPump thread (tid=2), SPU init (nspu=6), SPURS regimes (Spurs1 5SPU, Spurs2 Zlib), FlipPump, cellPad/Kb/Mouse init, sceNp init, FIOS 1.3.5 init, fios threads, SysCacheMount, first RSX display clear and first `[VPIB] index buffer` + `[dk] DK_BARRIER_DRAWS: 0 counts` (first draw), then **`abort: result 0x367 (2359-0001)`** — that is deko3D `dk::detail::RaiseError(DkResult_Fail=1)` → `diagAbortWithResult(MAKERESULT(359,1))`, called during the first draw/present path. No `[dk] lost:` / channel error lines preceded it. No drakengard_crash.txt (deko3D aborts via diagAbortWithResult, bypassing abort wrapper).
+- Also logged (to fix later): `[spu_workload] async dispatch MISS fp=0x00E729804474449A size=38100 ... dropped` — the SPU workload for that program image was not lifted/registered.
+- Added `src/gpu/drk_dk_diag.c` + `LINKER:--wrap=_ZN2dk6detail10RaiseErrorE8DkResult`: logs `deko3D RaiseError(result=N) called from +0x<elf offset>` relative to `_start` to identify the exact DK_ERROR site. Rebuilt (NRO 201,599,173 B, SHA-256 `120675CC053CAFC70026BE8311BA32FDB71E6EF4B8BEC7AFBF6DF9F2AFF210BA`) and installed/verified on SD via MTP; awaiting next launch log.
+
+## Session 13 — 2026-12-28 (deko3D abort located: dkMemBlockCreate)
+
+- Next hardware log showed `[dk] deko3D RaiseError(result=1) called from +0xb691634`; mapped in the ELF to `dkMemBlockCreate` (0xB6915B0..0xB691640). In deko3d source this is `MemBlock::initialize()` returning `DkResult_Fail` — one of `nvMapCreate`, `nvAddressSpaceMap` (pitch / image Generic_16BX2 / C32_2CRA), `nvAddressSpaceMapFixed`, or `codeSeg.allocSpace`. Happens right at the first draw (after `[VPIB] index buffer: 6291456 indices (48 MB)` / `[dk] DK_BARRIER_DRAWS: 0 counts`), most likely the first RSX texture-pool heap (`gpu_heap_create(TEX_POOL_CHUNK)` with MEM_IMAGE flags) or a buffer chunk block.
+- Extended `src/gpu/drk_dk_diag.c`: wraps `dkMemBlockCreate` (logs size/flags/storage before the call) + `nvMapCreate` / `nvAddressSpaceMap` / `nvAddressSpaceMapFixed` (log failures with rc/size/kind/handle); link options `--wrap` for all four. Rebuilt (201,599,173 B, SHA-256 `F52B5F7E6DA88BDD316EAD9D0D35EE7335EBBC4B9E81CD12BD6FA829AF1BA375`), installed/readback-verified on SD; awaiting next launch log.
+
+## Session 14 — 2026-12-28 (fixed deko3D abort cause + wired lifted SPU workloads)
+
+- Trace showed the aborting block: `dkMemBlockCreate size=16777216 flags=0xa storage=0x1c0000000` = `zc_probe()` in `gpu_dk.c` (guest-memory zero-copy **diagnostic** probe, default on) — `vm_base + 0xC0000000` with `CpuCached|GpuCached`; `nvMapCreate` succeeded but `nvAddressSpaceMap(kind=Pitch)` failed rc=0x275c (LibnxNvidia, IoctlFailed). deko3D's release `dkMemBlockCreate` calls `RaiseError` instead of returning NULL, so the probe aborted the process on first present. The backend does not use its result. Fix: `DESNX_DK_ZC_PROBE` now defaults **off** (opt-in with `=1`), documented in the comment.
+- Second bug found from the same log: `[spu_workload] async dispatch MISS fp=0x00E729804474449A size=38100` — the generated SPU workload registry DID contain that fingerprint (`spu_0001_at_0179A380`), but **CMake never compiled the lifted SPU images** (`build/lifted/spu/*/spu_recomp.c`, 42 files/26.9 MB) or `spu_workloads.c` — so every SPURs task dispatch was missing and dropped. Added both to `DRK_GAME_SOURCES` under `DRK_HAVE_LIFTED`.
+- Rebuilt (`-Jobs 4`, 211.6 s): NRO **224,798,917 B (214.4 MiB)**, valid NRO0, SHA-256 `29E2A8C32395A73A3554B90F6D831CB7F6C35D1E70CF8D0C037775FC14593500`; `.text` 0xcbe31f8, `.tbss` 0x2498 (9,368 B), direct branch `8c: b 26434 <__libnx_exception_entry>`. Installed on SD via MTP and readback-verified; old NRO deleted.
+
+## Session 15 — 2026-12-28 (VFS/data-root wiring fix; missing SD disc tree found)
+
+- Hardware log after zc_probe fix/session 14: no deko3D abort; 23 guest threads, 3600+ presents, but screen stayed black. Title aborts its own game-data check: FIOS `/dev_hdd1` cache-full message (normal; reference also reports cache partition full) followed by `IO Failure detected with file /dev_hdd0/game/BLES00000DATA/USRDIR/FIOS-UNREALENGINE3` → `ContentErrorDialog: BROKEN_EXIT_GAMEDATA`. Only ~385 MB GPU memory used (no real game assets loaded yet).
+- Root cause 1: `nx_vfs_init` set `PS3_HDD0_ROOT`, which made `/dev_hdd0` bypass the title VFS hook and resolve to a separate empty tree. Reference console leaves `PS3_HDD0_ROOT` unset, resolves `/dev_hdd0` through `PS3_VFS_ROOT` and serves `/GAME/BLES00000DATA/...` through `mods.cpp` (`serve_install`: COOKEDSOUND/COOKEDPS3 from disc `PS3_GAME/USRDIR/SQEX03GAME`, rest from writable data root).
+- Fix: removed `PS3_HDD0_ROOT` (explicit `unsetenv`), set `PS3_GAMEDATA_ROOT` to `sdmc:/switch/drakengard-nx/gamedata`, pre-create `gamedata/dev_hdd0/game/BLES00000DATA/USRDIR/FIOS-UNREALENGINE3/SQEX03GAME/{COOKEDSOUND,COOKEDPS3}`; `game_boot.cpp` now calls `dod3_vfs_data_root(NX_HDD0_DIR)` instead of `NX_APP_DIR`.
+- Root cause 2 found while checking assets: the SD `game` folder had only legacy empty `BLES00000/USRDIR` and `BLES00000DATA/USRDIR` folders — **no `PS3_GAME` disc tree** (probe logged PARAM.SFO/EBOOT/PS3TOC missing, and `[mods] data=.../drakengard-nx` confirmed). The 15.58 GB, 8,795-file disc tree is present locally at `game_files/PS3_GAME` (COOKEDPS3 4,999,041,746 B / 3,259 files; COOKEDSOUND 404,393,598 B / 5,424 files; MOVIES 10,157,097,148 B / 95 files). MTP `CopyHere` must be kept alive by a running PowerShell process; an early 20 s copy was silently cut off after 169 files/165 MB.
+- Rebuilt `-Jobs 4` with VFS fix: NRO **224,798,917 B**, valid NRO0, SHA-256 `5B62EEF267EEC6DE86D796CAD0042DF3C0A643307A18493A2CCEB520D5304BF5`; installed on SD and readback-verified (old NRO deleted). PC validation build: exit 0, simd_parity PASS. Started a held MTP transfer of the full `game_files/PS3_GAME` tree into SD `game/PS3_GAME` (`out/sd_pull/copy_gamedata.ps1`, background job) — transfer takes tens of minutes; do not launch until complete.
+
+### Session 15b — TAR staging path for the missing SD game tree
+
+- Per-file MTP directory copy of `game_files/PS3_GAME` was far too slow (~320 files and 355 MB in several minutes; extrapolated hours). Stopped the helper and switched to archive staging.
+- Added a one-time Switch unpacker: `src/platform/nx_install.c` / `.h`, called from `main.cpp` before `consoleExit()` while the text console is still active. It extracts `sdmc:/switch/drakengard-nx/install/ps3game_00.tar`, `_01.tar`, ... into `sdmc:/switch/drakengard-nx/game/` when `install/READY` exists and `install/INSTALLED` does not. USTAR only, accepts regular files/dirs, validates header checksums and safe relative names, skips existing files with identical size (resume), prints/logs progress every 256 MB, writes `INSTALLED` only after all parts succeed. `install/` is created in `nx_vfs_init`; `NX_INSTALL_DIR` added to `nx_paths.h`.
+- Generated verified USTAR parts locally excluding `SQEX03GAME/MOVIES` (to get the title booting first): `out/game_archive/ps3game_00.tar` 2,964,254,720 B (1,876 files), `ps3game_01.tar` 2,465,495,040 B (6,824 files), plus `READY`; payload 5,423,867,536 B total. Both are below FAT32's 4 GiB limit.
+- Build: NRO **224,811,205 B**, valid NRO0, SHA-256 `7E8FFAC11F42D049BDE1E4F9268D45B802F004DFCD5331420AC796AC212B5BF1` (nx_install.c compiled with one display-buffer truncation warning); installed/readback-verified on SD, old NRO deleted. SD `install/` created. Started single-file held MTP transfer of `ps3game_00.tar` (started 21:59:02 local, holder alive to 22:44) — verify remote size/complete before copying `ps3game_01.tar`, then copy `READY` last and launch.
+
+### Session 15c — archive transfer complete, final NRO installed, ready for first-launch unpack
+
+- Both TAR parts transferred via held single-file MTP `CopyHere` and confirmed at full size on SD: `install/ps3game_00.tar` 2,964,254,720 B, `install/ps3game_01.tar` 2,465,495,040 B, `install/READY` 7 B. (Explorer/svchost I/O sampled to confirm the copy finished before releasing each holder.)
+- Fixed `nx_install.c` console line buffer (`char line[720]` for the part path) — no nx_install warnings on the final rebuild.
+- Final rebuild: NRO **224,811,205 B**, valid NRO0, SHA-256 `F5346DC3D33AE13F1B35E955454523B81257AB0B51951B5E689A0ED950D1AB32`; installed on SD via MTP and readback-verified (old NRO deleted). PC validation build exit 0, simd_parity PASS.
+- Next: first launch of this NRO should display "Unpacking game data..." on the text console, extract the two TAR parts into `game/PS3_GAME` (5,423,867,536 B across 8,700 files), write `install/INSTALLED`, then proceed into the normal game boot with the corrected VFS hook. Need pull the next SD log to confirm extraction and see how far the title gets.
+
+## Session 16 — 2026-12-28 (TAR unpack succeeded; ppu_vfs_root assignment missing)
+
+- Hardware run with TAR installer: extraction **succeeded** — log `[install] DONE: 8700 entries, 5172 MB processed (3696 MB written)`, progress through both parts, `INSTALLED` marker present, and SD `game/PS3_GAME/USRDIR/SQEX03GAME/PS3TOC.TXT` (659,474 B), `COOKEDPS3`, `COOKEDSOUND` verified over MTP. First-run console progress works.
+- Still black with `BROKEN_EXIT_GAMEDATA`. Log line: `[cellGame] content root (host /dev_hdd0/game): ./gamedata/dev_hdd0/game` despite `PS3_VFS_ROOT` = `sdmc:/switch/drakengard-nx/game`. Root cause: our `game_boot.cpp` never assigned the runtime global `ppu_vfs_root`; it remained the compiled-in `"."`. Reference `refs/dod3-recomp/src/main.cpp` does `ppu_vfs_root = getenv("PS3_VFS_ROOT")` in `derive_vfs_root()` before loading. The wrong root also affected `cellFs` disc paths (PS3_GAME) and the mods title hook.
+- Fix: in `game_boot.cpp`, declare `extern "C" const char* ppu_vfs_root` and assign from `getenv("PS3_VFS_ROOT")` right after `set_default_env()`, logging it. Rebuilt (`-Jobs 4`, 16.8 s): NRO **224,811,205 B**, valid NRO0, SHA-256 `D2EA35C5E03C1E3034D97B971A36EDFD02F7CFB14C106A85D603D7E8CD6D4A9C`; installed/readback-verified on SD, old NRO deleted. PC validation build exit 0, simd_parity PASS.
+- Next launch should skip unpacking (INSTALLED present), log `ppu_vfs_root = sdmc:/switch/drakengard-nx/game`, show `[cellGame] content root ... = sdmc:/switch/drakengard-nx/game/game` (hook then redirects /GAME/BLES00000DATA to `sdmc:/switch/drakengard-nx/gamedata/dev_hdd0/game/BLES00000DATA`, cooked dirs from `game/PS3_GAME/USRDIR/SQEX03GAME`), and hopefully pass the FIOS game-data check and start loading real assets.
+
+## Session 17 — 2026-12-28 (real game data reads; SHA-1 mismatch because 1.01 patch data was missing)
+
+- Launch with ppu_vfs_root assigned: no crash dump, title now truly opens disc data. Log shows `ppu_vfs_root = sdmc:/switch/drakengard-nx/game`, `[cellGame] content root ... = sdmc:/switch/drakengard-nx/game/game`, and mods redirects COOKEDPS3/COOKEDSOUND to `game/PS3_GAME/...`; reads `PS3TOC.TXT` (659,474 B), TROPHY.TRP (72 trophies), then opens/reads `COALESCED_INT.BIN` from COOKEDPS3. Title still calls ContentErrorDialog BROKEN_EXIT_GAMEDATA: `IO Failure detected with file .../COOKEDPS3/COALESCED_INT.BIN`; "SW closed because an error occurred" is the title's exit path, not a host crash.
+- Root cause from reference `refs/dod3-recomp/src/main.cpp:1193-1200`: the engine verifies startup/script packages and COALESCED files against a SHA-1 table compiled into the EBOOT (guest 0x019AD200, 14 entries `name\0 + 20-byte SHA-1`) and a mismatch is that exact IO Failure. Parsed the 1.01 EBOOT table: `coalesced_int.bin` expects `796eb04ead8d527c0ddd1345dd3f53ad61dec30a`, which matches the **1.01 patch's** `COALESCED_INT.BIN` (252,656 B), not the base-disc file (310,352 B, SHA-1 `2247213d71fe6dbd0faf86cd898edff23cb2f238`). The base disc's data was being used because only EBOOT.BIN had been extracted from the official 1.01 PKG.
+- Extracted the whole official 1.01 PKG with `refs/dod3-recomp/ps3recomp/tools/pkg_extract.py` into `build/ps3_patch_101_data` (after locally installing pycryptodome into gitignored `build/pydeps`; full extract then takes seconds instead of many minutes). It contains 56 files (162,022,389 B) under `USRDIR/PATCH/SQEX03GAME/COOKEDPS3`, including the updated COALESCED_INT/FRA BINs, startup/script packages and TFC texture patches.
+- Installed the patch overlay over MTP to the path the title's VFS resolves for the update dir: `game/game/BLES00000/USRDIR/PATCH` on SD (equivalent to `<PS3_VFS_ROOT>/game/BLES00000/USRDIR/PATCH`, since our PS3_VFS_ROOT = `game`). Verified on SD: exactly 56 files, 162,022,389 bytes, COALESCED_INT.BIN 252,656 B, SQEX03GAME.XXX 8,484,012 B, TEXTURES_PATCH.TFC 92,203,442 B.
+- No NRO rebuild needed for this step; current installed NRO is still SHA-256 `D2EA35C5E03C1E3034D97B971A36EDFD02F7CFB14C106A85D603D7E8CD6D4A9C` (224,811,205 B). Next launch should find the update overlay, match the EBOOT SHA-1 table and get past the dummy Coalesced load.
+
+## Session 18 — 2026-12-28 (SHA check passes; real rendering begins; missing startup movie)
+
+- With the 1.01 patch overlay installed the title passes its data checks: log shows mods redirects for PATCH COOKEDPS3 files, opens/reads `/dev_hdd0/game/BLES00000/USRDIR/PATCH/SQEX03GAME/COOKEDPS3/COALESCED_INT.BIN`, no more BROKEN_EXIT_GAMEDATA. It proceeds to mod patching, a new RenderingThread, GPU memory 447 MB / 12 blocks / 24 textures / 20 buffers / 14 pipelines / 28 shaders, 18 targets, dozens of real draws, and frames advancing past 2100 presents.
+- Next blocker: `[fs] open FAIL '/dev_bdvd/PS3_GAME/USRDIR/SQEX03GAME/MOVIES/STARTLOAD.BIK'` → `IO Failure detected ... STARTLOAD.BIK` → in-title `cellMsgDialog` "There has been a disc read error. The game cannot continue. Please quit and restart the game." (Not a host crash; the game stays running on the error dialog.)
+- Cause: MOVIES (95 files, 10,157,097,148 B) was deliberately left out of the initial game-data TARs. Copied the startup/opening subset first (4 files, 218,100,212 B) to SD `game/PS3_GAME/USRDIR/SQEX03GAME/MOVIES`: STARTLOAD.BIK (300,980 B), STARTLOAD_FR.BIK (276,364 B), UE3_LOGO.BIK (4,831,844 B), D3_OPN_TEST.BIK (212,691,024 B); verified all four over MTP. Remaining 91 gameplay movies (~9.4 GiB) not yet copied; do that after confirming the title screen/next blocker. No NRO rebuild needed; still installed NRO SHA-256 `D2EA35C5E03C1E3034D97B971A36EDFD02F7CFB14C106A85D603D7E8CD6D4A9C`.
+
+## Session 19 — 2026-12-28 (loading screen rendered; hang from unresolved SPURS LFQueue push fixed)
+
+- With startup movies copied, the title displayed "NOW LOADING" and rendered real frames (cellMsgDialog/cellGcm draws, Bink shader files opened from disc, 28+ shaders/pipelines). Then the screen went black and the main thread blocked forever: `[cellSpurs] EventFlagWait BLOCKED ... flagEA=0x01A54D80 -- waiting for an SPU workload to cellSpursEventFlagSet it`.
+- Root cause in log: `[hle] UNRESOLVED NID 0x8A85674D -> faking CELL_OK` right after opening COALESCED_INT.BIN and BINK shaders; 0x8A85674D = `_cellSpursLFQueuePushBody` (third_party/ps3recomp/tools/nid_from_protos.json). Our `src/game/hle.cpp` had only weak empty `dod3_register_spurs_lfqueue`/`dod3_register_spurs_queue` hooks, and the real implementations existed only in `refs/dod3-recomp/src/kernel/` (never copied). Without the LFQueue push, the Edge zlib inflate request was never queued to the SPU job → no event-flag signal → wait hang.
+- Ported `refs/dod3-recomp/src/kernel/{sre.h,spurs_lfqueue.cpp,spurs_queue.cpp}` verbatim into `src/game/` (reference is read-only; files copied with their attribution headers) and added `src/game/spurs_lfqueue.cpp` + `src/game/spurs_queue.cpp` to `DRK_GAME_SOURCES` in CMakeLists.txt. These provide real `_cellSpursLFQueueInitialize` / `_cellSpursLFQueuePushBody`, `_cellSpursQueueInitialize` / `cellSpursQueuePushBody` / `cellSpursQueuePopBody`, and strong `dod3_lfq_push_32`.
+- Build: NRO **224,831,685 B**, valid NRO0, SHA-256 `6BABE463831B9B4193174DFA817F2ECC115703713A9FE1B429A7985A7D87A476`; nm shows `T dod3_register_spurs_lfqueue`, `T dod3_register_spurs_queue`, `T dod3_lfq_push_32`; `.text` size 0xcbe9cb8, `.tbss` 0x2528 (9,512 B). No new compiler warnings from the ported files. Installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS.
+- SD currently has only the 4 startup/opening movies (STARTLOAD.BIK, STARTLOAD_FR.BIK, UE3_LOGO.BIK, D3_OPN_TEST.BIK); remaining 91 gameplay movies (~9.4 GiB) still need copying once the title screen is confirmed.
+
+## Session 20 — 2026-12-28 (SPURS queue works; loading film runs; missing SPU overlays + MP3 codec stand-in fixed)
+
+- After porting the LFQueue/Queue code, hardware log shows the inflate queue working (`[edgezlib] async worker pool started`, 44-thread run, 11 shaders compiled + 40 from cache, real rendering). The 0x8A85674D unresolved NID is gone.
+- Next hang: main thread again in `cellSpurs EventFlagWait`, on flag 0x01B0EE80 of taskset 0x01B0D500. Earlier in the log the task's SPU image 1 ends: `[spu] img=1 branched into unlifted LS 0x37018 (lr=0x03930) -- ending the job`; the waiting thread then never gets signaled. `0x37018` is in the MultiStream DSP plugin block (LS 0x37000), not in image 1's own ELF. Also `/dev_flash/sys/external/flashMP3.pic` failed to open and the guest printed `Multistream: mp3 failed to load MP3 codec (are you using the correct flash?)`. Reference `src/main.cpp:3311-3322` says the title loads this one firmware file when the first MP3 stream starts; without it the audio SPU task dies and the game hangs on the next sound. Our source already has the native MP3 decoder and `mp3_standin.h` (1,516-byte SPU stand-in) but the boot never wrote it or set `PS3_DEV_FLASH`, and the lift never built SPU overlays.
+- Added `tools/make_spu_overlays.py` (adapted from reference for our `build/lifted/spu` paths and `third_party/ps3recomp/tools`), and wired `wrap` before `build_spu_workloads.py` and `register` after it in `tools/lift_dod3.py`.
+- Ran overlay generation against the existing 42-image lift: generated `build/lifted/spu/images/spu_ovl_msdsp_37000.elf` and `spu_ovl_mp3native_1A900.elf`; lifted them as SPU images **42** and **41** respectively (44 images total now). Generated `build/lifted/spu/spu_overlays.c` registering signatures `spu_ovl_msdsp_37000` (MS DSP plugin block, span 0x2D20, image 42) and `spu_ovl_mp3native_1A900` (our MP3 stand-in, span 0x400, image 41). Added the overlay C files (glob) and `spu_overlays.c` to CMake under `DRK_HAVE_LIFTED`.
+- `game_boot.cpp`: writes `k_dod3_mp3_standin` to `sdmc:/switch/drakengard-nx/gamedata/dev_flash/sys/external/flashMP3.pic` at boot (if not already identical, unless `DOD3_MP3_NATIVE=0` or a PS3_DEV_FLASH path is supplied) and sets `PS3_DEV_FLASH` to that folder. Also added reference console env defaults `SPURS_TASKSET_CONTENTION=01AA7700`, `SPU_CRI_IMAGE=-1`.
+- Build: NRO **225,065,157 B**, valid NRO0, SHA-256 `883E82EB6D739C56C4BEB18CBE0209628475790E69CDE971AF1BBA62C8EA4943`; nm shows `dod3_spu_overlays_register`, `T spu_ovl_mp3native_1A900_spu_func_0001A910`, `T spu_ovl_msdsp_37000_spu_func_00037018`, strong `g_dod3_mp3_sony_entry`. Installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS.
+- Next launch should write the stand-in at boot (log `[mp3] flashMP3.pic stand-in ready` and `[boot] PS3_DEV_FLASH`), let the mixer load the MS DSP overlay by its signature, and dispatch both the DSP and MP3 hooks. Still only the 4 startup/opening movies on SD; remaining 91 gameplay movies not copied yet.
+
+## Session 21 — 2026-12-29 (opening film plays with audio; renderer exhausts shader slots)
+
+- User report after session 20 overlays: cutscene nearly triggered, but black/green triangles then perfect audio and no video. Pulled new 385,217-byte log (23:21:03). Overlay/MP3 setup worked: log shows `[mp3]`/`PS3_DEV_FLASH` lines and audio plays; UE3_LOGO.BIK and D3_OPN_TEST.BIK were opened from MOVIES via `/dev_bdvd`, Bink IO/Snd threads ran, and 2,701 presents were reached. So SPU decode/audio and movie file access work.
+- Renderer failure in the log: after ~2301 memo hits, `[dk] shader_create: more than 4096 shaders`, then every subsequent `[FP] PS compile FAIL` / `[VP] per-draw VS compile FAIL` and the cutscene draws have no valid pipeline. Present stats show 2,422 pipelines but 4,096 shaders. The SD shader cache (`shader_cache/dk/shaders.pak`, 1,008,395 B, pulled and parsed) holds only **101 compiled `.dksh` records** (359,168 B; avg 3,556 B) plus 128 text records and 56 memo records. Thus the 4,096 slots were mostly duplicate backend shader handles for the same compiled DKSH across pipeline state variants, not 4,096 unique shaders.
+- Fix in `src/gpu/gpu_dk.c`: (1) content-based reuse in `dk_shader_create` for non-wait DKSH descriptors — compares stage, size, 32-bit FNV hash, `full_key`, and exact code bytes; returns the existing shader handle when identical, so all pipelines share one deko3D shader; (2) added `Shd.at` to locate code for comparison; (3) raised `MAX_SHADERS` 4096→16384, `MAX_PIPELINES` 8192→32768, `CODE_SIZE` 24→64 MiB as safety margin (D3D12 backend allows 65536 shaders). `dk_shader_destroy` remains a no-op, so shared/pipeline-referenced code is safe.
+- Cache answer for user: the cache is already persisted to SD (`shader_cache/dk/shaders.pak`) and loaded at boot; recompilation of new variants is logged by `[dk]` lines, but there is no prebuilt Switch pipeline list in the repo to prewarm offline yet (only UE3 DXBC corpus for validation). An on-screen "compiling shaders" indicator is not implemented in the minimal Switch boot path; can add after picture is confirmed.
+- Build: NRO **225,065,157 B**, valid NRO0, SHA-256 `70C62B378A94840A5F2B9055DF235F180DA9F1B4B5DB889967A64560E36C1B6F`; no gpu_dk warnings; installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS.
+
+## Session 22 — 2026-12-29 (title/menu renders; pipeline table explosion + native archive crash found)
+
+- After shader reuse, user reports movies worked, menu "okayish", some artifacts at Press Start then major artifacting / broken image. Pulled latest log (184,481 B, run 23:29:34) and crash dump (2,040 B).
+- Shader reuse confirmed: shaders stayed at 92→104 (not 4096). Pipeline records, however, kept growing: present 901→3,853 pipelines, 1201→7,866, stable 7,920, present 3001→18,039, then **32,768 (MAX_PIPELINES)** at present 3301; then `[FP] PSO FAIL` for many programs and artifacts. Reference docs (TECHNICAL.md around 512-515, 578-579) say a whole-game sweep records only **1,784 programs / 2,130 states** on D3D12, so >32k states indicates the pipeline key is missing/recreating far too often rather than a real need. PC `refs/demons-souls-nx` D3D12 has dynamic pipeline list (no fixed MAX_PIPELINES); deko3D has fixed tables.
+- Crash dump: `type=0x101, ESR=0x92000046, FAR=nro guest 0xC4A00000`; PC=nro+0xcbfd998 = `memmove`, LR=nro+0xacdf9bc = `hook_archive_async_serialize+0x23C` (our `src/game/archive_native.cpp`). Root cause: native fast path does a host `memcpy(vm_base+data, vm_base+src, n)` without prefaulting the destination on Switch, where the 4 GiB guest window commits pages lazily. `g_ppu_vm_page` ST bits were set for guest 0xC49E7800..0xC4A0EFB0 but host page 0xC4A00000 wasn't mapped yet.
+- Fixed `archive_native.cpp`: under `__SWITCH__`, `ps3_switch_vm_touch_range(data,n)` and `(src,n)` before the host memcpy. This commits/touches the pages so the copy can't fault; lifted path still handles overlap/watches. Built clean.
+- Raised `MAX_PIPELINES` 32768→262144 in `gpu_dk.c` (Pipe is 192 B, so ~50 MB table; D3D12 backend has no fixed cap). Left `MAX_SHADERS=16384`, `CODE_SIZE=64 MiB`; measured records: Pipe=192 B, Shd=184 B, DkShader=128 B.
+- Build NRO **225,065,157 B**, valid NRO0, SHA-256 `352C25F4BB7B749B884000FE638E88CE2114E2B8ED0D558957EA480BC246CE35`; installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS.
+- Added temporary diagnostic env `HASHDBG=1` and `PSOMISSDBG=1` to SD `settings.txt` (original kept as `settings.txt.old`); these log which pipeline-key field differs on a miss and how many distinct FP ucode hashes each fp_addr produces. (A bad first upload created `settings_diag.txt`; corrected with source filename exactly `settings.txt`, verified 628 B on SD.) Next run should reveal the per-draw drifting key field.
+- Cache answer: `shader_cache/dk/shaders.pak` is already persisted/loaded; it held 101 compiled DKSH (~359 KB), 128 text records, 56 memo records after the run. True premade Switch pipeline cache would need a per-title pipeline list; the repo has only the UE3 DXBC validation corpus, not a guest pipeline list. On-screen shader-cache progress indicator still not implemented.
+
+## Session 23 — 2026-12-29 (diagnostic run: vertex/pipeline key churn; first prefault attempt was a no-op)
+
+- User launched diagnostic run (23:38:42, log 181,004 B, crash dump 2,040 B). Settings loaded 8 entries; `PSOMISSDBG` produced 12 `[PSOMISS] ... differs: vs_idx vs_hash` lines for pixel programs, while `[dk]` shader stats showed 92–104 shaders. Pipeline count still exploded: present 901→3,438, 1201→8,323, 1501→24,568 (then crash). So shader reuse is working; **pipeline keys are churning**.
+- Crash dump: `type=0x101, ESR=0x92000047, FAR=nro guest 0xC4B00000`, PC=nro+0xcbfd9d8 (`memmove`), LR=nro+0xacdf9f4 (`hook_archive_async_serialize+...`). The session 22 prefault attempt did NOT fix it: `ps3_switch_vm_touch_range` calls `demand_commit`, but `guest_space()` is false in NRO hardware-fault mode (`s_fault == 1`), so it returned without committing. The resulting host memcpy touched an uncommitted page; the hardware fault handler could not map it (likely map-count exhaustion / host path) and the process crashed.
+- Fixes:
+  - `third_party/ps3recomp/runtime/platform/switch/switch_host.c`: added `int ps3_switch_vm_commit_range(ea,n)` which, when `nx_guest_window()` backs `vm_base`, calls `nx_guest_commit(ea,n)` directly (works in NRO fault mode); explicit/emulator path still uses `demand_commit`. `ps3_switch_vm_touch_range` now calls this, so ppu_fs prefaults work too.
+  - `src/game/archive_native.cpp`: fast path calls `ps3_switch_vm_commit_range` for data and src; if either fails it logs `[archive] host commit failed` and falls back to the lifted loader instead of doing the memcpy.
+  - `src/platform/nx_guest.c`: `MAX_MAPS` 8192→65536 (GuestMapping is 32 B; avoids map-count exhaustion).
+  - **Pipeline cache keying**: our older `rsxcore` bucketed `VPFPEntry` by guest `fp_addr` and compared it, while the current reference D3 backend keys by fragment **code hash** and not address (its comment: moving/ring-uploaded shader programs otherwise make every draw miss). Ported this to `rsxc_fp.inc` (bucket `ucode_hash`, removed `fp_addr` equality) and updated `rsxc_state.inc` comment. `fp_addr` remains stored for diagnostics and per-draw constant lookup.
+- Diagnostic env now on SD `settings.txt` (637 B): `HASHDBG=1`, `PSOMISSDBG=1`, `PERF=1` (plus original settings; backups `settings.txt.diag1`, `settings.txt.old`; stray `settings_diag.txt` from the bad upload remains).
+- Build: NRO **225,065,157 B**, valid NRO0, SHA-256 `65DBBCEDD159EE645821F24C80D1E1F17399D25CB317CA09E42F20905C1CD5CC`; installed/readback-verified on SD (old NRO deleted); PC validation exit 0, simd_parity PASS. Next run's PERF lines will show PSO calls/misses and VS compiles; if pipelines still inflate, the remaining cause is vertex-shader `vs_idx/vs_hash` churn.

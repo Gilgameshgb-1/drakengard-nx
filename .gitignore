@@ -1,0 +1,95 @@
+# =============================================================================
+# drakengard-nx — Legal & Workspace Hygiene .gitignore
+# =============================================================================
+
+# Strict local-only / proprietary / generated directories
+game_files/
+refs/
+logs/
+build/
+build*/
+out/
+SD_LOG/
+gamedata/
+
+# Stray root PS3 disc dumps (never commit user's game files)
+Drakengard 3*/
+PS3_GAME/
+PS3_DISC.SFB
+Vimm's Lair.txt
+EBOOT.BIN
+EBOOT.ELF
+EBOOT_*.ELF
+EBOOT.elf
+!src/game/cpu/eboot.h
+
+# PS3 binaries, executables, archives, UE3 packages, media
+*.iso
+*.pkg
+*.bin
+*.elf
+*.self
+*.sprx
+*.sfo
+*.trp
+*.cpk
+*.upk
+*.xxx
+*.bik
+*.at3
+*.mp3
+*.pam
+*.msf
+*.sdat
+*.edat
+*.rap
+
+# Switch build artifacts & compiled proprietary shader binaries
+*.nro
+*.nso
+*.nacp
+*.kip
+*.nsp
+*.xci
+*.dksh
+*.dxbc
+*.spv
+
+# Statically lifted / recompiled game C++ output (generated locally from user's EBOOT)
+generated/
+lifted/
+recomp_out/
+**/recomp_generated/
+**/recomp_funcs/
+**/*_recomp_*.cpp
+**/*_recomp_*.c
+**/*_lifted_*.cpp
+**/*_lifted_*.c
+!third_party/ps3recomp/runtime/spu/spu_lifted_thread.c
+!third_party/ps3recomp/runtime/syscalls/spu_lifted_fallback.c
+**/ppc_recomp_*.cpp
+**/ppc_recomp_*.h
+
+# IDE / OS / Python / CMake clutter
+.vscode/
+.idea/
+.vs/
+.cache/
+__pycache__/
+*.py[cod]
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.d
+*.map
+*.lst
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+.DS_Store
+Thumbs.db
