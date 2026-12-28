@@ -371,3 +371,19 @@
   - **Double-present blinking GONE**; `M0010_E0010.BIK` played at 30 FPS with zero disc errors; skipping cutscene loaded Zero (`PL_01_SF.XXX`), weapon (`WP00_000_SF.XXX`), and battle music (`MUSIC_S05A_A/B/C_SCD.XXX`).
   - **"Audio only, no visuals" root cause**: Not a freeze — the first 3D Chapter 0 frame compiled **448 new UE3 shaders** on Cortex-A57 (`195 ms` avg = ~87 s, `0 failed`, all persisted to `sdmc:/switch/drakengard-nx/shader_cache/dk/shaders.pak`).
 - **Implemented `nx_notice_draw()`** in `src/gpu/drk_gpu_glue.c`: 2× scaled 5×7 bitmap overlay drawing `COMPILING SHADERS (N)` at the bottom-left via `gpu_dk.c::compile_notice()`, so shader compilation bursts are clearly visible on screen.
+
+## Session 27 — 2026-12-29 (Fixed synchronous shader-compile black screen & top-10% Bink tear line)
+
+- **Pulled Session 26 hardware log** (`251,124 B`):
+  - **Root cause of black screen + invisible `COMPILING SHADERS (N)` badge after skipping Chapter 0 cutscene**:
+    - `src/gpu/rsxc_dk.c::dka_on()` returned `on && s_dk_played`, where `s_dk_played` was only set to `1` inside `rsx_dk_prepare_list()` (never called by `drakengard-nx`).
+    - As a result, `dka_on()` was **always 0**: every new shader compiled **synchronously** on the `main` RSX thread (499 new shaders × ~200 ms = ~100 s blocking `dk_swap_present()`, with 902 cache hits already in `shaders.pak`), `rsx_dk_waiting()` stayed `0` (so `compile_notice()` never drew), and `dks_defer(1)` was never armed.
+  - **Fix (`src/gpu/rsxc_dk.c`)**:
+    - Added `dk_async_arm()` called from `rc_be_create()`: sets `s_dk_played = 1` and calls `dks_defer(1)` so background async shader compilation and deferred `shaders.pak` writes are active immediately.
+    - Enabled `nx_thread_alloc_on()` inside `dka_worker()` (lock-free per-thread `rpmalloc` arena for `glslang`/`SPIRV-Cross`/`uam`) and spawned 2 low-priority (`dkprep=59@15`) `dka_worker` threads (`DESNX_DK_ASYNC_THREADS`, default 2) for 2× faster background compilation while frames continue presenting with `COMPILING SHADERS (N)`.
+  - **Root cause & fix for top-10% horizontal screen tear line during `M0010_E0010.BIK` (`src/game_boot.cpp`)**:
+    - In the frame-clock loop, `cellGcmTickFlip()` cleared `flip_status` *before* `cellGcm_rsx_process_fifo()` and `rsx_out_backend_present()` finished uploading Bink's guest Y/Cb/Cr planes (`0x30000000..0x30200000`), allowing `RenderingThread` to start decoding frame `N+1` top-to-bottom while RSX was still copying frame `N`.
+    - Reordered the loop to drain FIFO + present pending flip *before* `cellGcmTickVBlank()` / `cellGcmTickFlip()`, and lowered the outer poll sleep from `4 ms` to `1 ms`.
+- **Verified builds**:
+  - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (27.39 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`, SHA-256 `FD7CB5B9E832C28E...`.

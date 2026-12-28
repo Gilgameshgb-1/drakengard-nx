@@ -72,10 +72,15 @@ void rsx_dk_spv_options(void)
 }
 /* (also set by the start's screen before the boot, nx_screen.c: the DKSH key reads them, and gpu_spv_edits' E3 with
  * them; until 2026-12-10 the screen ran with the defaults and gave every program another key than the game's) */
+static void dk_async_arm(void);
+
 static gpu_device* rc_be_create(const gpu_device_desc* dd)
 {
     gpu_device* const d = gpu_dk_create(dd);
-    if (d) rsx_dk_spv_options();
+    if (d) {
+        rsx_dk_spv_options();
+        dk_async_arm();
+    }
     return d;
 }
 
@@ -624,11 +629,22 @@ static int dka_on(void)
     }
     return on && s_dk_played;
 }
+static void dk_async_arm(void)
+{
+    /* drakengard-nx boots directly into the game without DemonSoulsNX's
+     * pre-boot nx_screen.c calling rsx_dk_prepare_list(). Arm s_dk_played
+     * here so dka_on() enables background async shader compilation and
+     * deferred shaders.pak writes instead of blocking the RSX main thread. */
+    InterlockedExchange(&s_dk_played, 1);
+    if (dka_on()) dks_defer(1);
+    printf("[dk] async shader compiler: %s\n", dka_on() ? "ON" : "OFF (DESNX_DK_ASYNC=0)");
+}
 unsigned rsx_dk_waiting(void) { return (unsigned)s_dka_waiting; }
 static void* dka_worker(void* arg)
 {
     (void)arg;
     { extern void nx_place(const char* name); nx_place("dkprep"); }
+    nx_thread_alloc_on();
     for (;;) {
         pthread_mutex_lock(&s_dka_lk);
         while (!s_dka_first && !dks_unwritten()) pthread_cond_wait(&s_dka_cv, &s_dka_lk);
@@ -650,19 +666,26 @@ static void* dka_worker(void* arg)
         }
         dks_flush();
     }
+    nx_thread_alloc_off();
     return NULL;
 }
 static void dka_wake(void)   /* a job, or a record to write */
 {
     static volatile LONG started;
     if (InterlockedCompareExchange(&started, 1, 0) == 0) {
-        pthread_t t;
-        pthread_attr_t a;
-        pthread_attr_init(&a);
-        pthread_attr_setstacksize(&a, 4u << 20);
-        if (pthread_create(&t, &a, dka_worker, NULL) == 0) pthread_detach(t);
-        else printf("[dk] in the background: no thread for the compiles\n");
-        pthread_attr_destroy(&a);
+        const char* e = getenv("DESNX_DK_ASYNC_THREADS");
+        int nthreads = e && *e ? atoi(e) : 2;
+        if (nthreads < 1) nthreads = 1;
+        if (nthreads > 2) nthreads = 2;
+        for (int i = 0; i < nthreads; i++) {
+            pthread_t t;
+            pthread_attr_t a;
+            pthread_attr_init(&a);
+            pthread_attr_setstacksize(&a, 4u << 20);
+            if (pthread_create(&t, &a, dka_worker, NULL) == 0) pthread_detach(t);
+            else printf("[dk] in the background: no thread %d for the compiles\n", i);
+            pthread_attr_destroy(&a);
+        }
     }
     pthread_mutex_lock(&s_dka_lk);
     pthread_cond_signal(&s_dka_cv);

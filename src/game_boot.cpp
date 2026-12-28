@@ -308,25 +308,30 @@ extern "C" int drk_game_boot()
         const uint64_t now = now_us();
         int fired = 0;
         while ((int64_t)(now - next_tick) >= 0 && fired < 240) {
-            cellGcmTickVBlank();
-            cellGcmTickFlip();
+            /* Drain the FIFO and present any completed frame BEFORE
+             * cellGcmTickFlip() clears flip_status: Bink decodes the next
+             * video frame top-to-bottom into 0x30000000 the instant flip
+             * status clears, which otherwise races upload_texture() and
+             * produces a horizontal tear line in the top ~10% of the frame. */
+            cellGcm_rsx_process_fifo();
             if (cellGcm_take_flip_pending()) {
                 rsx_out_backend_present();
                 last_flip = cellGcm_flip_request_count();
                 frames++;
             }
-            cellGcm_rsx_process_fifo();
+            cellGcmTickVBlank();
+            cellGcmTickFlip();
             next_tick += 16667;
             fired++;
         }
         if (fired >= 240) next_tick = now;   /* fell too far behind: resync */
 
+        cellGcm_rsx_process_fifo();
         if (cellGcm_take_flip_pending()) {
             rsx_out_backend_present();
             last_flip = cellGcm_flip_request_count();
             frames++;
         }
-        cellGcm_rsx_process_fifo();
         const unsigned fc = cellGcm_flip_request_count();
         if (fc != last_flip) {
             rsx_out_backend_present();
@@ -337,7 +342,7 @@ extern "C" int drk_game_boot()
             rsx_out_backend_present();
         }
         {
-            struct timespec ts = { 0, 4000000 };   /* 4 ms poll, like dod3-recomp's FIFO sleep */
+            struct timespec ts = { 0, 1000000 };   /* 1 ms poll for low-latency FIFO drain */
             nanosleep(&ts, nullptr);
         }
     }
