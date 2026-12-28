@@ -295,8 +295,9 @@ extern "C" int drk_game_boot()
         return -5;
     }
 
-    /* --- frame clock (main thread) --- */
+    /* --- frame clock (main thread, matching dod3-recomp's console loop) --- */
     uint64_t next_tick = now_us();
+    uint64_t last_boot_present = next_tick;
     unsigned last_flip = 0;
     uint64_t frames = 0;
     for (;;) {
@@ -311,6 +312,7 @@ extern "C" int drk_game_boot()
             cellGcmTickFlip();
             if (cellGcm_take_flip_pending()) {
                 rsx_out_backend_present();
+                last_flip = cellGcm_flip_request_count();
                 frames++;
             }
             cellGcm_rsx_process_fifo();
@@ -321,6 +323,7 @@ extern "C" int drk_game_boot()
 
         if (cellGcm_take_flip_pending()) {
             rsx_out_backend_present();
+            last_flip = cellGcm_flip_request_count();
             frames++;
         }
         cellGcm_rsx_process_fifo();
@@ -329,6 +332,9 @@ extern "C" int drk_game_boot()
             rsx_out_backend_present();
             last_flip = fc;
             frames++;
+        } else if (fc == 0 && (now - last_boot_present) >= 16667) {
+            last_boot_present = now;
+            rsx_out_backend_present();
         }
         {
             struct timespec ts = { 0, 4000000 };   /* 4 ms poll, like dod3-recomp's FIFO sleep */

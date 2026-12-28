@@ -354,3 +354,13 @@
   - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
   - Deployed `drakengard_nx.nro` + clean `settings.txt` (`HASHDBG`/`PSOMISSDBG` removed, `PERF=1` kept) via `tools/deploy_mtp.ps1` and verified SHA-256 readback on Switch SD.
 - **Note on Gameplay Movies**: Only 4 startup movies (`STARTLOAD.BIK`, `STARTLOAD_FR.BIK`, `UE3_LOGO.BIK`, `D3_OPN_TEST.BIK`) are currently on SD; if Chapter 0 tries to open `M0010_E0010.BIK` (483.8 MiB) after `BG00_CHC_10_MAP.XXX`, copy it via MTP next.
+
+## Session 25 — 2026-12-29 (Start Game & Chapter 0 load + AutoSave PASS; fixed double-present blink + copied Chapter 0 movies)
+
+- **Pulled Session 24 hardware log** (`262,054 B`):
+  - **AutoSave FIXED**: `[cellSaveData] SAVE complete for 'NPUB31251-SAVE'`, `AutoSave result=0x00000000`.
+  - **FIFO-park freeze & ENOMEM FIXED**: Zero `[FIFOSTEP]`/`[FIFODUMP]` hangs, zero `pthread_create` failures; Chapter 0 (`BG00_CHC_10_MAP.XXX`, `LD01..LD15`, `BG00_CHC_10_EVENT`, `BG00_10_DEMO`, `BG00_10_DRAGONACTION`) loaded completely at **47–58 FPS** (133 pipelines, 194 shaders, 0 misses in steady state).
+  - **Root causes of "blinking / stops past Start Game"**:
+    1. **Double-present bug in `src/game_boot.cpp`**: `cellGcm_take_flip_pending()` called `rsx_out_backend_present()` without updating `last_flip = cellGcm_flip_request_count()`, so `if (fc != last_flip)` fired a second empty present every frame (alternating real frame / black clear → blinking). Fixed to match `refs/dod3-recomp/src/main.cpp`.
+    2. **Missing Chapter 0 opening movie `M0010_E0010.BIK`** (`483.8 MiB`): `PreLoadMovie` failed with `errno=2` → `cellMsgDialog` "disc read error" + aborted `CHARTEXTURES.TFC`. Extended `tools/deploy_mtp.ps1` with `-MovieFiles` and deployed fixed `.nro` + `M0010_E0010.BIK` & `M0010_E0030.BIK` via MTP.
+- **Verified build**: `.\tools\build_nx.ps1 -Jobs 4` EXIT 0 (17.39 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`, SHA-256 `A5F29E5E3B343C87...`.

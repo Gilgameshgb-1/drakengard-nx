@@ -10,6 +10,7 @@ param(
     [string]$NroPath      = "D:\drakengard-nx\build\nx-release\drakengard_nx.nro",
     [string]$SettingsPath = "",
     [string]$ShadersPak   = "",
+    [string[]]$MovieFiles = @(),
     [switch]$SkipVerify
 )
 
@@ -20,6 +21,7 @@ if ($PSVersionTable.PSVersion.Major -ge 6) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $MyInvocation.MyCommand.Path, '-NroPath', $NroPath)
     if ($SettingsPath) { $argList += @('-SettingsPath', $SettingsPath) }
     if ($ShadersPak)   { $argList += @('-ShadersPak', $ShadersPak) }
+    if ($MovieFiles.Count -gt 0) { $argList += @('-MovieFiles', ($MovieFiles -join ',')) }
     if ($SkipVerify)   { $argList += '-SkipVerify' }
     & powershell.exe @argList
     exit $LASTEXITCODE
@@ -147,5 +149,13 @@ if ($SettingsPath) {
 }
 if ($ShadersPak) {
     Push-MtpFile -LocalFile $ShadersPak -RemoteDir ($appDir + @('shader_cache', 'dk')) -Verify (-not $SkipVerify)
+}
+if ($MovieFiles.Count -gt 0) {
+    $moviesDir = $appDir + @('game', 'PS3_GAME', 'USRDIR', 'SQEX03GAME', 'MOVIES')
+    foreach ($mf in $MovieFiles) {
+        if ($mf) {
+            Push-MtpFile -LocalFile $mf -RemoteDir $moviesDir -Verify $false
+        }
+    }
 }
 Write-Host "[mtp] Done."
