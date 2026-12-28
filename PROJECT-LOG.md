@@ -364,3 +364,10 @@
     1. **Double-present bug in `src/game_boot.cpp`**: `cellGcm_take_flip_pending()` called `rsx_out_backend_present()` without updating `last_flip = cellGcm_flip_request_count()`, so `if (fc != last_flip)` fired a second empty present every frame (alternating real frame / black clear → blinking). Fixed to match `refs/dod3-recomp/src/main.cpp`.
     2. **Missing Chapter 0 opening movie `M0010_E0010.BIK`** (`483.8 MiB`): `PreLoadMovie` failed with `errno=2` → `cellMsgDialog` "disc read error" + aborted `CHARTEXTURES.TFC`. Extended `tools/deploy_mtp.ps1` with `-MovieFiles` and deployed fixed `.nro` + `M0010_E0010.BIK` & `M0010_E0030.BIK` via MTP.
 - **Verified build**: `.\tools\build_nx.ps1 -Jobs 4` EXIT 0 (17.39 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`, SHA-256 `A5F29E5E3B343C87...`.
+
+## Session 26 — 2026-12-29 (Chapter 0 cutscene plays & skips into gameplay; 448 shaders cached; added on-screen shader-compiling badge)
+
+- **Pulled Session 25 hardware log** (`279,418 B`):
+  - **Double-present blinking GONE**; `M0010_E0010.BIK` played at 30 FPS with zero disc errors; skipping cutscene loaded Zero (`PL_01_SF.XXX`), weapon (`WP00_000_SF.XXX`), and battle music (`MUSIC_S05A_A/B/C_SCD.XXX`).
+  - **"Audio only, no visuals" root cause**: Not a freeze — the first 3D Chapter 0 frame compiled **448 new UE3 shaders** on Cortex-A57 (`195 ms` avg = ~87 s, `0 failed`, all persisted to `sdmc:/switch/drakengard-nx/shader_cache/dk/shaders.pak`).
+- **Implemented `nx_notice_draw()`** in `src/gpu/drk_gpu_glue.c`: 2× scaled 5×7 bitmap overlay drawing `COMPILING SHADERS (N)` at the bottom-left via `gpu_dk.c::compile_notice()`, so shader compilation bursts are clearly visible on screen.
