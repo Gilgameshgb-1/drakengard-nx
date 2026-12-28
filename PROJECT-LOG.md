@@ -402,3 +402,17 @@
 - **Verified builds**:
   - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (27.98 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`.
+
+## Session 29 — 2026-12-29 (Disabled `DESNX_DK_LEAN` for UE3 MRT/HDR + offline PC `shaders.pak` pre-compiler)
+
+- **Pulled Session 28 hardware log** (`255,811 B`) + inspected live Chapter 0 Switch screenshots:
+  - **Zero `TEXPOOL` OOM errors** (Session 28's +104 MiB RAM + 32 MiB heap fix eliminated all memory errors!).
+  - **Root causes of blue void / black soldiers / 12 FPS during gameplay**:
+    1. `DESNX_DK_LEAN=1` (Demon's Souls single-target lean-PS rewrite) was stripping `SV_TARGET1..3` / saturating outputs and triggering synchronous `full_ps()` compiles on `main` (`[fxc 2.71s 6]`) for UE3's deferred MRT / `RGBA16F` HDR passes. Disabled via `setd("DESNX_DK_LEAN", "0")` in `src/game_boot.cpp`.
+    2. 84–113 uncompiled Chapter 0 pixel shaders were still compiling in the background (`dka_worker` using ~79% of a core), skipping draws for soldiers/environment while compiling.
+- **Built offline PC `shaders.pak` pre-compiler** (`tools/prebuild_shaders_pak.py` + `--tag` mode in `tools/host_shader_pipe.cpp`):
+  - Pulled `shaders.pak` (10.92 MiB, 92 `.vs` + 846 `.ps`), verified exact `dk_cache_file()` FNV-1a key parity (`opt=40`, 586/846 existing non-lean hits), and compiled all **260** remaining non-lean `.ps` shaders via `drk_shader_pipe_host.exe` + `uam.exe` (**260/260 ok, 0 fail in 8.8 s** → `4,359` records, `11.44 MiB`).
+- **Verified builds & deploy**:
+  - `.\tools\build_pc.ps1`: **EXIT 0**.
+  - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (17.79 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`.
+  - Deployed `drakengard_nx.nro` + pre-built `shaders.pak` (`11.44 MiB`) via `tools/deploy_mtp.ps1`.

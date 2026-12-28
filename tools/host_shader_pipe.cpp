@@ -99,6 +99,18 @@ static gpu_layout_desc make_rsx_layout() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    /* Match rsx_dk_spv_options() in src/gpu/rsxc_dk.c */
+    gpu_sc_spv_set_options(
+        (GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE)) |
+        GPU_SC_SPV_FETCH_CLAMP);
+
+    if (argc == 2 && std::strcmp(argv[1], "--tag") == 0) {
+        char tag[512] = {0};
+        gpu_spv_tag(gpu_spv_guest_layout(), tag, sizeof(tag));
+        std::printf("TAG=%s\nOPT=%u\n", tag, gpu_sc_spv_options());
+        return 0;
+    }
+
     if (argc != 4) {
         std::fprintf(stderr, "Usage: %s <vs|ps> <in.hlsl> <out.glsl>\n", argv[0]);
         return 2;

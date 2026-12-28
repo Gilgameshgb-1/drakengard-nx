@@ -168,6 +168,10 @@ void set_default_env()
      * at ~91% of a Cortex-A57 core. Only debug check modes disable it. */
     setd("RSX_FP_SAT_ALPHA", "1a9b74dc1afc2a84");
     setd("RSX_SCALE_MIN", "200");
+    /* UE3 uses deferred MRT + RGBA16F HDR targets; Demon's Souls' single-target
+     * lean-PS rewrite (DESNX_DK_LEAN=1) strips SV_TARGET1..3, saturates HDR
+     * outputs, and triggers synchronous full_ps() compiles on main. */
+    setd("DESNX_DK_LEAN", "0");
     setd("PPU_QOS_INTERACTIVE", "CDevSd");
     setd("SPU_QOS_INTERACTIVE", "1");
     setd("DOD3_MSDSP_FAST", "1");
