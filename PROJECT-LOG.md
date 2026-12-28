@@ -387,3 +387,18 @@
 - **Verified builds**:
   - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (27.39 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`, SHA-256 `FD7CB5B9E832C28E...`.
+
+## Session 28 — 2026-12-29 (Live 3D Chapter 0 at 25–37 FPS; fixed `PS3_SPU_DIRECT=0` CPU burn + `TEXPOOL` OOM/flicker)
+
+- **Pulled Session 27 hardware log** (`436,395 B`, 3,851 lines):
+  - **Live 3D Chapter 0 gameplay confirmed!** `[dk] async shader compiler: ON`, 706 cached shaders loaded in 0.5 s, remaining ~85 compiled in background while gameplay ran at **25–37 FPS**.
+  - **Three high-impact issues found in the log and fixed**:
+    1. **SPU CPU burn (`spu task 91%` of a full Cortex-A57 core)**: `src/game_boot.cpp` had hardcoded `setd("PS3_SPU_DIRECT", "0")`, forcing every SPU branch across 80,000+ MultiStream/PhysX/ShaderPatching tasks through the slow indirect dispatch trampoline (`dod3-recomp` only sets `0` in debug check modes). Removed so direct SPU tail calls (`PS3_SPU_DIRECT=1`) are active.
+    2. **`TEXPOOL` OOM & texture eviction thrashing (flickering textures / missing atlases)**: `DRK_THREAD_ALLOC_MB=160` + `dk_heap_create()`'s 128 MiB reserve on 64 MiB `TEX_POOL_CHUNK` required 208 MiB free RAM, causing `memory: insufficient heap headroom for 192 MiB block (+16 MiB reserve)` → `[TEXPOOL] memory is short: 417 / 235 textures released` down to `15 MB free` (causing failed texture allocations to bind `empty_rgba8`).
+       - Lowered `DRK_THREAD_ALLOC_MB` `160 → 64` MiB in `settings.txt` (+96 MiB RAM reclaimed).
+       - Lowered `TEX_POOL_CHUNK` on `__SWITCH__` `64 → 32` MiB (`third_party/ps3recomp/libs/video/rsxcore/rsxc_texture.inc`) and `dk_heap_create()` reserve `128 → 48` MiB (`src/gpu/gpu_dk.c`), reducing heap headroom threshold from 208 MiB to 96 MiB.
+       - Lowered `CHUNK` `32 → 16` MiB and `CODE_SIZE` `32 → 24` MiB in `src/gpu/gpu_dk.c` (+8 MiB RAM, halved chunk fragmentation).
+    3. **`A8_UNORM` view swizzle fallback (`src/gpu/gpu_dk.c::make_view`)**: Check `(v->format ? v->format : t->format) == GPU_FORMAT_A8_UNORM` so `A8_UNORM` font/alpha views inheriting texture format still get `(0,0,0,R)` swizzle.
+- **Verified builds**:
+  - `.\tools\build_pc.ps1`: **EXIT 0** (`simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (27.98 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`.

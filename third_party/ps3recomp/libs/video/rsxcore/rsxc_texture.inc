@@ -496,9 +496,15 @@ static void tex_stage_frame(void)
  * one and joined with its pair (at its offset ^ its size) again, and when the
  * GPU layer refuses a heap the textures unused for longest are released
  * (tex_idle_release). */
+#ifdef __SWITCH__
+#define TEX_POOL_CHUNK   (32ull << 20)       /* 32 MiB heaps on Switch: avoids 192+ MiB headroom OOM */
+#define TEX_POOL_MIN     (64ull << 10)
+#define TEX_POOL_CLASSES 10                  /* 64 KB << 0..9 = 32 MB */
+#else
 #define TEX_POOL_CHUNK   (64ull << 20)
 #define TEX_POOL_MIN     (64ull << 10)
 #define TEX_POOL_CLASSES 11                  /* 64 KB << 0..10 = 64 MB */
+#endif
 typedef struct { gpu_heap heap; u64 off; } TexBlock;
 static TexBlock*   s_tp_free[TEX_POOL_CLASSES];
 static int         s_tp_free_n[TEX_POOL_CLASSES], s_tp_free_cap[TEX_POOL_CLASSES];

@@ -65,8 +65,8 @@
                                     * 2^19 (524 288) refused the pool by 1 070 and the replay drew with no
                                     * SRV: `[D3D12] SRV heap creation failed` and a black image. */
 #define SAMPLER_DESCS  4096u       /* the sampler handle's 12 bits */
-#define CHUNK          (32u << 20)
-#define CODE_SIZE      (32u << 20)   /* 32 MiB Maxwell DKSH code heap; UE3's validated corpus is ~10.2 MiB */
+#define CHUNK          (16u << 20)   /* 16 MiB chunks: halves fragmentation & OOM threshold on 3.2 GiB Switch */
+#define CODE_SIZE      (24u << 20)   /* 24 MiB Maxwell DKSH code heap; UE3's validated corpus is ~10.2 MiB */
 #define CMD_MEM        (1u << 20)
 #define PUSH_UBO       256u        /* a CONST32 slot's uniform buffer */
 #define FREES          4096u
@@ -912,7 +912,7 @@ static gpu_heap dk_heap_create(gpu_device* d, const gpu_heap_desc* desc)
 {
     DkDev* dd = DD(d);
     gpu_heap none = {0};
-    if (dd->nheap >= MAX_HEAPS || !nx_system_room(desc->size + (128u << 20))) return none;   /* (the rest of the game needs some) */
+    if (dd->nheap >= MAX_HEAPS || !nx_system_room(desc->size + (48u << 20))) return none;   /* (the rest of the game needs some) */
     DkMemBlockMaker m;
     dkMemBlockMakerDefaults(&m, dd->dev, (uint32_t)align_up(desc->size, DK_MEMBLOCK_ALIGNMENT));
     m.flags = kind_flags(MEM_IMAGE);
@@ -1130,7 +1130,7 @@ static void make_view(const Tex* t, const gpu_view_desc* v, DkImageView* out)
         (v->format == 47 || v->format == 22))   /* X24_TYPELESS_G8_UINT, X32_TYPELESS_G8X24_UINT */
         out->dsSource = DkDsSource_Stencil;
     if (v->kind == GPU_VIEW_SRV) {
-        if (v->format == GPU_FORMAT_A8_UNORM) {
+        if ((v->format ? v->format : t->format) == GPU_FORMAT_A8_UNORM) {
             out->swizzle[0] = out->swizzle[1] = out->swizzle[2] = DkImageSwizzle_Zero;
             out->swizzle[3] = DkImageSwizzle_Red;
         }

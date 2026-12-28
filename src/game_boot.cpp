@@ -163,7 +163,9 @@ void set_default_env()
     setd("PS3_GAME_PATCH", "1");             /* 1.01 finds its PATCH folder */
     setd("GCM_FIFO_NO_RESYNC", "1");
     setd("GCM_SUBCH1_2D", "1");
-    setd("PS3_SPU_DIRECT", "0");
+    /* Keep PS3_SPU_DIRECT=1 (default): PS3_SPU_DIRECT=0 forces every SPU
+     * branch through the slow indirect trampoline, pinning MultiStream/PhysX
+     * at ~91% of a Cortex-A57 core. Only debug check modes disable it. */
     setd("RSX_FP_SAT_ALPHA", "1a9b74dc1afc2a84");
     setd("RSX_SCALE_MIN", "200");
     setd("PPU_QOS_INTERACTIVE", "CDevSd");
