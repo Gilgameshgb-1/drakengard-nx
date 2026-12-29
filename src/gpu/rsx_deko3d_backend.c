@@ -44,7 +44,9 @@ extern void nx_port_present(unsigned draws);
 #define DE_MAX_PIPE      4096u
 #define DE_MAX_SH        4096u
 #define DE_MAX_BUF       1024u
-#define DE_MAX_QUERIES   1024u
+#define DE_Q_PER_FRAME   512u
+#define DE_MAX_QUERIES   (DE_NFRAMES * DE_Q_PER_FRAME)
+#define DE_MAX_FENCED    64u
 #define DE_TEX_TABLES    4096u         /* 4096 * 16 = 65536 SRV descriptors (2048/frame) */
 #define DE_SAMP_TABLES   128u          /* 128 * 16 = 2048 sampler descriptors (< 4096 max) */
 #define DE_VTEX_TABLES   256u          /* 256 * 4 = 1024 VS SRV descriptors */
@@ -116,6 +118,12 @@ typedef struct {
 } DePendingQ;
 
 typedef struct {
+    gpu_fence fence;
+    void (*done)(void* arg);
+    void* arg;
+} DeFencedCb;
+
+typedef struct {
     gpu_device*    dev;
     gpu_swapchain  swap;
     gpu_texture    swap_img[8];
@@ -174,17 +182,21 @@ typedef struct {
     float          depth_bounds_max;
     uint64_t       last_vs_cb_va;
     int            last_vs_cb_valid;
+    uint64_t       last_tex_hash;
+    int            last_tex_valid;
     uint32_t       draws_this_frame;
     uint32_t       presents;
 
-    /* Occlusion queries */
+    /* Per-frame occlusion queries + async fenced callbacks */
     gpu_query_pool qpool;
     gpu_buffer     qrb;
     uint64_t*      qrb_map;
-    uint32_t       q_next;
-    uint32_t       q_active; /* 1-based index, 0 = none */
-    DePendingQ     q_pend[DE_MAX_QUERIES];
-    uint32_t       q_pend_n;
+    uint32_t       q_used[DE_NFRAMES];
+    uint32_t       q_active; /* 1-based global index, 0 = none */
+    DePendingQ     q_pend[DE_NFRAMES][DE_Q_PER_FRAME];
+    uint32_t       q_pend_n[DE_NFRAMES];
+    DeFencedCb     fenced[DE_MAX_FENCED];
+    uint32_t       fenced_n;
 
     /* Resource tables (1-based handles) */
     DeTex          tex[DE_MAX_TEX];
@@ -224,6 +236,25 @@ static gpu_format de_fmt(rsx_be_format f)
     case RSX_BE_FMT_R32F:            return GPU_FORMAT_R32_FLOAT;
     case RSX_BE_FMT_R32G32B32A32F:   return GPU_FORMAT_R32G32B32A32_FLOAT;
     default:                         return GPU_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
+static uint32_t de_fmt_row_bytes(gpu_format f, uint32_t w)
+{
+    switch (f) {
+    case GPU_FORMAT_R8_UNORM:           return w;
+    case GPU_FORMAT_R8G8_UNORM:         return w * 2u;
+    case GPU_FORMAT_R16_UNORM:          return w * 2u;
+    case GPU_FORMAT_R16G16_UNORM:
+    case GPU_FORMAT_R16G16_FLOAT:
+    case GPU_FORMAT_R32_FLOAT:
+    case GPU_FORMAT_R8G8B8A8_UNORM:     return w * 4u;
+    case GPU_FORMAT_R16G16B16A16_FLOAT: return w * 8u;
+    case GPU_FORMAT_R32G32B32A32_FLOAT: return w * 16u;
+    case GPU_FORMAT_BC1_UNORM:          return ((w + 3u) / 4u) * 8u;
+    case GPU_FORMAT_BC2_UNORM:
+    case GPU_FORMAT_BC3_UNORM:          return ((w + 3u) / 4u) * 16u;
+    default:                            return w * 4u;
     }
 }
 
@@ -344,6 +375,47 @@ static gpu_sampler de_get_sampler(const rsx_be_sampler_desc* s)
     return gpu_sampler_get(s_de.dev, &d);
 }
 
+static void de_flush_queries_slot(uint32_t fi)
+{
+    const uint32_t n = s_de.q_pend_n[fi];
+    if (!n || !s_de.qrb_map) {
+        s_de.q_pend_n[fi] = 0;
+        s_de.q_used[fi] = 0;
+        return;
+    }
+    /* Refresh CPU cache for readback buffer before reading resolved counts */
+    (void)gpu_buffer_map(s_de.dev, s_de.qrb,
+                         (uint64_t)(fi * DE_Q_PER_FRAME) * sizeof(uint64_t),
+                         (uint64_t)DE_Q_PER_FRAME * sizeof(uint64_t));
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t qi = s_de.q_pend[fi][i].q_idx;
+        const uint64_t cnt = s_de.qrb_map[qi];
+        rsx_draw_engine_query_result(s_de.q_pend[fi][i].report_idx, cnt);
+    }
+    s_de.q_pend_n[fi] = 0;
+    s_de.q_used[fi] = 0;
+}
+
+static void de_retire_fenced(int wait_all)
+{
+    if (!s_de.fenced_n || !s_de.dev) return;
+    gpu_fence done_f = wait_all ? UINT64_MAX : gpu_fence_completed(s_de.dev);
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < s_de.fenced_n; i++) {
+        DeFencedCb cb = s_de.fenced[i];
+        if (wait_all && cb.fence) {
+            gpu_fence_wait(s_de.dev, cb.fence, 5000);
+            done_f = UINT64_MAX;
+        }
+        if (!cb.fence || done_f >= cb.fence) {
+            if (cb.done) cb.done(cb.arg);
+        } else {
+            s_de.fenced[keep++] = cb;
+        }
+    }
+    s_de.fenced_n = keep;
+}
+
 static gpu_cmd* de_cmd(void)
 {
     if (!s_de.cmd) {
@@ -351,11 +423,14 @@ static gpu_cmd* de_cmd(void)
             gpu_fence_wait(s_de.dev, s_de.frame_fence[s_de.fi], 5000);
             s_de.frame_fence[s_de.fi] = 0;
         }
+        de_flush_queries_slot(s_de.fi);
+        de_retire_fenced(0);
         s_de.cmd = gpu_cmd_begin(s_de.dev, s_de.fi);
         s_de.up_off = 0;
         s_de.tex_tab_cur = s_de.fi * (DE_TEX_TABLES / DE_NFRAMES);
         s_de.vtex_tab_cur = s_de.fi * (DE_VTEX_TABLES / DE_NFRAMES);
         s_de.last_vs_cb_valid = 0;
+        s_de.last_tex_valid = 0;
         s_de.targets_dirty = 1;
         gpu_cmd_set_layout(s_de.cmd, s_de.layout);
         /* Restore live state across mid-frame flushes so draws are never dropped
@@ -374,35 +449,29 @@ static gpu_cmd* de_cmd(void)
     return s_de.cmd;
 }
 
-static void de_flush_queries_locked(void)
-{
-    if (!s_de.q_pend_n || !s_de.qrb_map) return;
-    for (uint32_t i = 0; i < s_de.q_pend_n; i++) {
-        const uint32_t qi = s_de.q_pend[i].q_idx;
-        const uint64_t cnt = s_de.qrb_map[qi];
-        rsx_draw_engine_query_result(s_de.q_pend[i].report_idx, cnt);
-    }
-    s_de.q_pend_n = 0;
-    s_de.q_next = 0;
-}
-
 static void de_submit_and_wait(void* user, u32 reason)
 {
     (void)user; (void)reason;
+    const uint32_t fi = s_de.fi;
+    const uint32_t qbase = fi * DE_Q_PER_FRAME;
     if (!s_de.cmd) {
-        if (s_de.frame_fence[s_de.fi]) {
-            gpu_fence_wait(s_de.dev, s_de.frame_fence[s_de.fi], 5000);
-            s_de.frame_fence[s_de.fi] = 0;
+        for (uint32_t i = 0; i < DE_NFRAMES; i++) {
+            if (s_de.frame_fence[i]) {
+                gpu_fence_wait(s_de.dev, s_de.frame_fence[i], 5000);
+                s_de.frame_fence[i] = 0;
+            }
+            de_flush_queries_slot(i);
         }
-        de_flush_queries_locked();
+        de_retire_fenced(1);
         return;
     }
     if (s_de.q_active) {
         gpu_cmd_query_end(s_de.cmd, s_de.qpool, s_de.q_active - 1u);
         s_de.q_active = 0;
     }
-    if (s_de.q_pend_n && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
-        gpu_cmd_query_resolve(s_de.cmd, s_de.qpool, 0, s_de.q_next, s_de.qrb, 0);
+    if (s_de.q_used[fi] && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
+        gpu_cmd_query_resolve(s_de.cmd, s_de.qpool, qbase, s_de.q_used[fi],
+                              s_de.qrb, (uint64_t)qbase * sizeof(uint64_t));
     }
     gpu_cmd_end(s_de.dev, s_de.cmd);
     gpu_submit_desc sd;
@@ -412,18 +481,65 @@ static void de_submit_and_wait(void* user, u32 reason)
     const gpu_fence f = gpu_submit(s_de.dev, list, 1, &sd);
     s_de.cmd = NULL;
     s_de.last_vs_cb_valid = 0;
+    s_de.last_tex_valid = 0;
     if (f) gpu_fence_wait(s_de.dev, f, 5000);
-    s_de.frame_fence[s_de.fi] = 0;
-    de_flush_queries_locked();
+    s_de.frame_fence[fi] = 0;
+    for (uint32_t i = 0; i < DE_NFRAMES; i++) de_flush_queries_slot(i);
+    de_retire_fenced(1);
+}
+
+static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
+{
+    (void)user;
+    de_retire_fenced(0);
+    const uint32_t fi = s_de.fi;
+    const uint32_t qbase = fi * DE_Q_PER_FRAME;
+    gpu_fence f = 0;
+    if (s_de.cmd) {
+        if (s_de.q_active) {
+            gpu_cmd_query_end(s_de.cmd, s_de.qpool, s_de.q_active - 1u);
+            s_de.q_active = 0;
+        }
+        if (s_de.q_used[fi] && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
+            gpu_cmd_query_resolve(s_de.cmd, s_de.qpool, qbase, s_de.q_used[fi],
+                                  s_de.qrb, (uint64_t)qbase * sizeof(uint64_t));
+        }
+        gpu_cmd_end(s_de.dev, s_de.cmd);
+        gpu_submit_desc sd;
+        memset(&sd, 0, sizeof sd);
+        sd.flags = GPU_SUBMIT_SIGNAL;
+        gpu_cmd* list[1] = { s_de.cmd };
+        f = gpu_submit(s_de.dev, list, 1, &sd);
+        s_de.cmd = NULL;
+        s_de.last_vs_cb_valid = 0;
+        s_de.last_tex_valid = 0;
+        s_de.frame_fence[fi] = f;
+        s_de.fi = (fi + 1u) % DE_NFRAMES;
+    } else {
+        const uint32_t prev = (fi + DE_NFRAMES - 1u) % DE_NFRAMES;
+        f = s_de.frame_fence[prev];
+    }
+    if (done) {
+        if (!f || gpu_fence_completed(s_de.dev) >= f) {
+            done(arg);
+        } else if (s_de.fenced_n < DE_MAX_FENCED) {
+            s_de.fenced[s_de.fenced_n++] = (DeFencedCb){ f, done, arg };
+        } else {
+            gpu_fence_wait(s_de.dev, f, 5000);
+            done(arg);
+        }
+    }
 }
 
 static uint32_t de_alloc_up(uint32_t bytes, uint32_t align)
 {
+    /* Ensure command buffer is open BEFORE allocating so de_cmd() never resets up_off=0 after us! */
+    (void)de_cmd();
     if (align < 16u) align = 16u;
     uint32_t off = (s_de.up_off + align - 1u) & ~(align - 1u);
     if (off + bytes > DE_UPLOAD_BYTES) {
         de_submit_and_wait(NULL, RSX_BE_FLUSH_VERTEX_RING);
-        de_cmd();
+        (void)de_cmd();
         off = 0;
     }
     s_de.up_off = off + bytes;
@@ -759,16 +875,17 @@ static void de_texture_upload(void* user, u32 texture, u32 face, u32 mip,
     if (!texture || texture >= DE_MAX_TEX || !s_de.tex[texture].used || !src || !row_bytes || !rows) return;
     DeTex* t = &s_de.tex[texture];
     if (t->is_alias) return;
-    gpu_cmd* c = de_cmd();
-    const uint32_t pitch = (row_bytes + 255u) & ~255u;
+    const uint32_t tight = de_fmt_row_bytes(t->fmt, w);
+    const uint32_t copy_w = (tight && tight < row_bytes) ? tight : row_bytes;
+    const uint32_t pitch = (copy_w + 255u) & ~255u;
     const uint32_t total = pitch * rows;
     if (total > DE_UPLOAD_BYTES) return;
     const uint32_t off = de_alloc_up(total, 512u);
-    c = de_cmd();
+    gpu_cmd* c = de_cmd();
     uint8_t* dst = s_de.up_map[s_de.fi] + off;
     const uint8_t* s = (const uint8_t*)src;
-    if (pitch == row_bytes) memcpy(dst, s, total);
-    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + r * pitch, s + r * row_bytes, row_bytes);
+    if (pitch == row_bytes && copy_w == row_bytes) memcpy(dst, s, total);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + r * pitch, s + r * row_bytes, copy_w);
 
     de_barrier_tex(c, t->tex, &t->st, GPU_STATE_COPY_DEST);
     gpu_footprint fp;
@@ -777,6 +894,7 @@ static void de_texture_upload(void* user, u32 texture, u32 face, u32 mip,
     const uint32_t sub = mip + face * t->mips;
     gpu_cmd_copy_buf_to_tex(c, t->tex, sub, 0, 0, 0, s_de.up_buf[s_de.fi], &fp);
     de_barrier_tex(c, t->tex, &t->st, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    s_de.last_tex_valid = 0;
 }
 
 static void de_texture_release(void* user, u32 texture)
@@ -1068,6 +1186,7 @@ static u32 de_depth_snapshot_rgba8(void* user, u32 depth, u32 w, u32 h)
     if (s_de.have_vp) gpu_cmd_set_viewport(c, &s_de.cur_vp);
     if (s_de.have_sc) gpu_cmd_set_scissor(c, &s_de.cur_sc);
     if (s_de.last_vs_cb_valid) gpu_cmd_bind_cb(c, 0, s_de.last_vs_cb_va);
+    s_de.last_tex_valid = 0;
     s_de.targets_dirty = 1;
     return ds->snap_rgba8_h;
 }
@@ -1076,8 +1195,13 @@ static u32 de_query_begin(void* user)
 {
     (void)user;
     if (!GPU_VALID(s_de.qpool)) return 0;
-    if (s_de.q_next >= DE_MAX_QUERIES) de_submit_and_wait(user, RSX_BE_FLUSH_QUERY_FENCE);
-    return ++s_de.q_next;
+    (void)de_cmd();
+    if (s_de.q_used[s_de.fi] >= DE_Q_PER_FRAME) {
+        de_submit_and_wait(user, RSX_BE_FLUSH_QUERY_FENCE);
+        (void)de_cmd();
+    }
+    const uint32_t local = s_de.q_used[s_de.fi]++;
+    return (s_de.fi * DE_Q_PER_FRAME) + local + 1u;
 }
 
 static void de_query_set(void* user, u32 query)
@@ -1095,10 +1219,12 @@ static void de_query_report(void* user, u32 query, u32 report_index)
 {
     (void)user;
     if (!query || query > DE_MAX_QUERIES) return;
-    if (s_de.q_pend_n < DE_MAX_QUERIES) {
-        s_de.q_pend[s_de.q_pend_n].q_idx = query - 1u;
-        s_de.q_pend[s_de.q_pend_n].report_idx = report_index;
-        s_de.q_pend_n++;
+    const uint32_t qi = query - 1u;
+    const uint32_t fi = qi / DE_Q_PER_FRAME;
+    if (fi < DE_NFRAMES && s_de.q_pend_n[fi] < DE_Q_PER_FRAME) {
+        const uint32_t slot = s_de.q_pend_n[fi]++;
+        s_de.q_pend[fi][slot].q_idx = qi;
+        s_de.q_pend[fi][slot].report_idx = report_index;
     }
 }
 
@@ -1159,7 +1285,7 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
         d.depth_clip = rs->depth_clamp ? 0u : 1u;
         d.depth_bias_mask = 0x7u;
         d.depth_test = rs->depth_test ? 1u : 0u;
-        d.depth_write = rs->depth_write ? 1u : 0u;
+        d.depth_write = (rs->depth_test && rs->depth_write) ? 1u : 0u;
         d.depth_func = de_cmp(rs->depth_func);
         d.stencil_test = rs->stencil_enable ? 1u : 0u;
         d.stencil_read_mask = (uint8_t)(rs->s_func_mask & 0xFFu);
@@ -1343,6 +1469,18 @@ static void de_bind_textures(void* user, const u32* textures,
 {
     (void)user;
     gpu_cmd* c = de_cmd();
+
+    /* Fast path: hash active texture handles + sampler descriptors to skip
+     * redundant 16-slot table writes when consecutive draws share bindings. */
+    uint64_t h = de_fnv(14695981039346656037ull, &mask, sizeof mask);
+    for (uint32_t u = 0; u < 16; u++) {
+        if (mask & (1u << u)) {
+            h = de_fnv(h, &textures[u], sizeof(u32));
+            h = de_fnv(h, &samplers[u], sizeof(rsx_be_sampler_desc));
+        }
+    }
+    if (s_de.last_tex_valid && s_de.last_tex_hash == h) return;
+
     const uint32_t half = DE_TEX_TABLES / DE_NFRAMES;
     const uint32_t end  = (s_de.fi + 1u) * half;
     if (s_de.tex_tab_cur >= end) {
@@ -1377,6 +1515,8 @@ static void de_bind_textures(void* user, const u32* textures,
     const uint32_t sbase = de_samp_table_find_or_make(s_de.samp_tabs, DE_SAMP_TABLES, &s_de.samp_lru,
                                                        s_de.samp_pool, samps, 16u);
     gpu_cmd_bind_table(c, 3, gpu_table_ref(s_de.dev, s_de.samp_pool, sbase));
+    s_de.last_tex_hash = h;
+    s_de.last_tex_valid = 1;
 }
 
 static void de_bind_vertex_textures(void* user, const u32* textures,
@@ -1642,12 +1782,15 @@ static void de_present(void* user, u32 surface)
     if (sw_i >= s_de.swap_n) return;
 
     gpu_cmd* c = de_cmd();
+    const uint32_t fi = s_de.fi;
+    const uint32_t qbase = fi * DE_Q_PER_FRAME;
     if (s_de.q_active) {
         gpu_cmd_query_end(c, s_de.qpool, s_de.q_active - 1u);
         s_de.q_active = 0;
     }
-    if (s_de.q_pend_n && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
-        gpu_cmd_query_resolve(c, s_de.qpool, 0, s_de.q_next, s_de.qrb, 0);
+    if (s_de.q_used[fi] && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
+        gpu_cmd_query_resolve(c, s_de.qpool, qbase, s_de.q_used[fi],
+                              s_de.qrb, (uint64_t)qbase * sizeof(uint64_t));
     }
 
     gpu_state sw_st = GPU_STATE_PRESENT;
@@ -1692,21 +1835,17 @@ static void de_present(void* user, u32 surface)
     const gpu_fence f = gpu_submit(s_de.dev, list, 1, &sd);
     s_de.cmd = NULL;
     s_de.last_vs_cb_valid = 0;
-    s_de.frame_fence[s_de.fi] = f;
+    s_de.last_tex_valid = 0;
+    s_de.frame_fence[fi] = f;
     gpu_swap_present(s_de.dev, s_de.swap, 1, 0);
-
-    if (s_de.q_pend_n && f) {
-        gpu_fence_wait(s_de.dev, f, 5000);
-        s_de.frame_fence[s_de.fi] = 0;
-        de_flush_queries_locked();
-    }
+    de_retire_fenced(0);
 
     nx_port_present(s_de.draws_this_frame);
     s_de.presents++;
     if (s_de.presents == 1 || (s_de.presents % 300) == 0)
         gpu_dk_report(s_de.dev, s_de.presents);
     s_de.draws_this_frame = 0;
-    s_de.fi = (s_de.fi + 1u) % DE_NFRAMES;
+    s_de.fi = (fi + 1u) % DE_NFRAMES;
 }
 
 static void de_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
@@ -1721,6 +1860,7 @@ static const rsx_draw_backend k_deko3d_backend = {
     .init                  = de_init,
     .shutdown              = de_shutdown,
     .submit_and_wait       = de_submit_and_wait,
+    .submit_fenced         = de_submit_fenced,
     .texture_create        = de_texture_create,
     .texture_upload        = de_texture_upload,
     .texture_release       = de_texture_release,

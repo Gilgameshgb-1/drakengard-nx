@@ -502,3 +502,15 @@
   - `drk_deko3d_pc_test.exe`: **Exit 0** (`assert_fail=0, dksh_fail=0`).
   - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,493,509 B`, `NRO0` VALID).
+
+
+### Session Update — Bulk GPU Performance & Correctness Batch (`rsx_deko3d_backend.c`)
+- **Fixes & Optimizations**:
+  - Mapped sparse `ATTR<k>` -> `deko3D` `location k` (`0be9050`) + RT→SRV cache barriers for sampled render targets (fixed flat gradient across movies/menus/gameplay).
+  - Fixed big-endian 32-bit word swap in `tools/host_shader_pipe.cpp --de2-batch` (`9723f60`), recompiling all `1,444 / 1,444` UE3 VS shaders (`0` fail) → `31,363`-record `shaders.pak` (`97.6%` instant cache hit rate on Switch, `0` fail).
+  - Added GPU vertex/index buffer caching (`de_buffer_wrap`, `de_buffer_release`, `de_draw_buffer`, `1024` buffer slots) + full GPU state preservation across mid-frame flushes (`c1e6fad`).
+  - Implemented non-blocking `de_present` + per-frame occlusion query slots (`DE_Q_PER_FRAME = 512`) + `de_submit_fenced` async fence callbacks, `de_bind_textures` descriptor memoization, `de_cmd()`-before-`de_alloc_up()` fix, tight `de_fmt_row_bytes` texture row copy, and `depth_write = (depth_test && depth_write)`.
+- **Verification**:
+  - `drk_deko3d_pc_test.exe`: **Exit 0** (`dksh_valid=16, dksh_fail=0, assert_fail=0`).
+  - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,501,701 B`, `NRO0` VALID).
