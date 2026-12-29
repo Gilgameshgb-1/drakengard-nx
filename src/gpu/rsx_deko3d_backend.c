@@ -1115,14 +1115,25 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
     d.ps = ps;
     d.topology_type = GPU_TOPOLOGY_TYPE_TRIANGLE;
 
+    /* gpu_shader_spv.cpp assigns ATTR<k> -> GLSL layout(location = k), and
+     * gpu_dk.c binds p->attr[k] directly to location k. Place each compacted
+     * attribute at slot k = layout->attrs[a] with offset a * 16. */
     const uint32_t nattr = (layout && layout->count <= 16) ? layout->count : 0u;
-    d.vertex.count = nattr;
+    uint32_t max_loc = 0;
+    for (uint32_t a = 0; a < nattr; a++)
+        if (layout->attrs[a] < 16u && layout->attrs[a] + 1u > max_loc)
+            max_loc = layout->attrs[a] + 1u;
+    d.vertex.count = max_loc;
     d.vertex.stride = vertex_stride;
+    for (uint32_t k = 0; k < max_loc; k++) {
+        strcpy(d.vertex.attr[k].semantic, "ATTR");
+        d.vertex.attr[k].semantic_index = k;
+        d.vertex.attr[k].format = GPU_FORMAT_R32G32B32A32_FLOAT;
+        d.vertex.attr[k].offset = 0u;
+    }
     for (uint32_t a = 0; a < nattr; a++) {
-        strcpy(d.vertex.attr[a].semantic, "ATTR");
-        d.vertex.attr[a].semantic_index = layout->attrs[a];
-        d.vertex.attr[a].format = GPU_FORMAT_R32G32B32A32_FLOAT;
-        d.vertex.attr[a].offset = a * 16u;
+        const uint32_t k = layout->attrs[a];
+        if (k < 16u) d.vertex.attr[k].offset = a * 16u;
     }
 
     if (rs) {
@@ -1328,6 +1339,8 @@ static void de_bind_textures(void* user, const u32* textures,
     for (uint32_t u = 0; u < 16; u++) {
         if ((mask & (1u << u)) && textures[u] && textures[u] < DE_MAX_TEX && s_de.tex[textures[u]].used) {
             DeTex* t = &s_de.tex[textures[u]];
+            if (t->is_alias)
+                gpu_cmd_barrier(c, t->tex, GPU_STATE_RENDER_TARGET, GPU_STATE_PIXEL_SHADER_RESOURCE);
             gpu_view_desc vd;
             memset(&vd, 0, sizeof vd);
             vd.texture = t->tex;
@@ -1367,6 +1380,8 @@ static void de_bind_vertex_textures(void* user, const u32* textures,
     for (uint32_t u = 0; u < 4; u++) {
         if ((mask & (1u << u)) && textures[u] && textures[u] < DE_MAX_TEX && s_de.tex[textures[u]].used) {
             DeTex* t = &s_de.tex[textures[u]];
+            if (t->is_alias)
+                gpu_cmd_barrier(c, t->tex, GPU_STATE_RENDER_TARGET, GPU_STATE_PIXEL_SHADER_RESOURCE);
             gpu_view_desc vd;
             memset(&vd, 0, sizeof vd);
             vd.texture = t->tex; vd.kind = GPU_VIEW_SRV; vd.dim = GPU_DIM_2D;

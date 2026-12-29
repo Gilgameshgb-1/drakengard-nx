@@ -768,9 +768,14 @@ int main() {
             "  o.c0 = t; o.c1 = t; o.c2 = t; return o;\n"
             "}\n";
         rsx_vertex_layout_plan vl{};
-        vl.count = 1; vl.attrs[0] = 0;
-        const u32 pipe = be->pipeline_create(be->user, k_vs, k_ps, &rs, &vl, 16, RSX_BE_FMT_R8G8B8A8, 3);
+        vl.count = 2; vl.attrs[0] = 0; vl.attrs[1] = 8;
+        const u32 pipe = be->pipeline_create(be->user, k_vs, k_ps, &rs, &vl, 32, RSX_BE_FMT_R8G8B8A8, 3);
         CHECK(pipe != 0, "MRT pipeline_create failed");
+        CHECK(g_st.last_pipe.vertex.count == 9 &&
+              g_st.last_pipe.vertex.attr[0].offset == 0 &&
+              g_st.last_pipe.vertex.attr[8].offset == 16,
+              "Sparse ATTR0+ATTR8 vertex location mapping mismatch! count=%u off0=%u off8=%u",
+              g_st.last_pipe.vertex.count, g_st.last_pipe.vertex.attr[0].offset, g_st.last_pipe.vertex.attr[8].offset);
         CHECK(g_st.last_pipe.blend_rt_mask == 0x5u, "blend_rt_mask=0x%x expected 0x5", g_st.last_pipe.blend_rt_mask);
         CHECK(g_st.last_pipe.write_mask_mrt[0] == GPU_WRITE_ALL, "RT0 mask mismatch");
         CHECK(g_st.last_pipe.write_mask_mrt[1] == (GPU_WRITE_R | GPU_WRITE_G), "RT1 mask=0x%x", g_st.last_pipe.write_mask_mrt[1]);
