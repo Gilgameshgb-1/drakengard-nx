@@ -11,25 +11,27 @@
 #define SLOTS (1u << 15)
 #define MOST_FILES (SLOTS / 4 * 3)
 #define MAGIC 0x4B505344u          /* "DSPK" */
+#define IDX_MAGIC 0x58495344u      /* "DSIX" */
 static const char k_head[16] = "DSNX shaders 1\n";
 
 typedef struct { uint32_t magic, size; uint64_t sum; char name[NAME]; } Rec;
 typedef struct { char name[NAME]; const uint8_t *p; uint32_t off, n; uint64_t sum; } Ent;
+typedef struct { uint32_t magic, count; uint64_t pak_size; } IdxHead;
+typedef struct { char name[NAME]; uint32_t off, n; uint64_t sum; } IdxEnt;
 
 static Ent s_ent[MOST_FILES];
 static uint16_t s_slot[SLOTS];     /* 1 + the entry */
 static unsigned s_n;
 static size_t s_bytes;
 static char s_path[640];
+static char s_idx_path[648];
 static long s_end;                 /* where the next record goes; 0: no file yet */
-static FILE *s_file;               /* open between dks_batch(1) and (0) */
-static FILE *s_rfile;              /* read handle for on-disk entries (p == NULL) */
+static FILE *s_file;               /* single shared r+b/w+b handle under s_file_lk (Switch FAT32 forbids dual handles) */
 static int s_batch, s_opened, s_defer;
 static unsigned s_written;         /* entries in the file, or given up; under s_file_lk */
 static int s_since;   /* s_since: records since the open; closed now and then, so that a console turned off keeps them */
 static pthread_rwlock_t s_lk = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t s_file_lk = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t s_rfile_lk = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t sum_of(const uint8_t *p, size_t n)   /* FNV-1a, 8 bytes at a time */
 {
@@ -61,12 +63,35 @@ static int put(const char *name, const uint8_t *p, uint32_t off, size_t n, uint6
     return 1;
 }
 
+static void save_idx(uint64_t pak_size)
+{
+    FILE *fi = fopen(s_idx_path, "wb");
+    if (!fi) return;
+    IdxHead h = { IDX_MAGIC, s_n, pak_size };
+    if (fwrite(&h, 1, sizeof h, fi) == sizeof h) {
+        IdxEnt *buf = (IdxEnt *)malloc((size_t)s_n * sizeof(IdxEnt));
+        if (buf) {
+            for (unsigned i = 0; i < s_n; i++) {
+                memcpy(buf[i].name, s_ent[i].name, NAME);
+                buf[i].off = s_ent[i].off;
+                buf[i].n   = s_ent[i].n;
+                buf[i].sum = s_ent[i].sum;
+            }
+            fwrite(buf, sizeof(IdxEnt), s_n, fi);
+            free(buf);
+        }
+    }
+    fclose(fi);
+}
+
 void dks_open(const char *dir)
 {
     if (s_opened) return;
     s_opened = 1;
     snprintf(s_path, sizeof s_path, "%s/shaders.pak", dir);
-    FILE *f = fopen(s_path, "rb");
+    snprintf(s_idx_path, sizeof s_idx_path, "%s/shaders.idx", dir);
+    FILE *f = fopen(s_path, "r+b");
+    if (!f) f = fopen(s_path, "rb");
     if (!f) return;
     fseek(f, 0, SEEK_END);
     const long size = ftell(f);
@@ -76,24 +101,47 @@ void dks_open(const char *dir)
         fclose(f);
         return;
     }
-    /* Index records on-disk without loading the entire pak into RAM (supports
-     * 15,000+ precompiled UE3 shaders in <1.2 MiB RAM). Checksums are verified
-     * on demand in dks_read(). */
-    size_t at = sizeof k_head;
     const size_t total = (size_t)size;
-    pthread_rwlock_wrlock(&s_lk);
-    while (at + sizeof(Rec) <= total) {
-        Rec r;
-        if (fseek(f, (long)at, SEEK_SET) != 0 || fread(&r, 1, sizeof r, f) != sizeof r) break;
-        if (r.magic != MAGIC || r.size > total - at - sizeof r || !memchr(r.name, 0, NAME)) break;
-        put(r.name, NULL, (uint32_t)(at + sizeof r), r.size, r.sum);
-        at += sizeof r + r.size;
+    size_t at = sizeof k_head;
+    int from_idx = 0;
+    /* Fast path: load shaders.idx in one fread (~20 ms vs 9 s FAT32 scan). */
+    FILE *fi = fopen(s_idx_path, "rb");
+    if (fi) {
+        IdxHead h;
+        if (fread(&h, 1, sizeof h, fi) == sizeof h && h.magic == IDX_MAGIC &&
+            h.pak_size == (uint64_t)total && h.count <= MOST_FILES) {
+            IdxEnt *buf = (IdxEnt *)malloc((size_t)h.count * sizeof(IdxEnt));
+            if (buf && fread(buf, sizeof(IdxEnt), h.count, fi) == h.count) {
+                pthread_rwlock_wrlock(&s_lk);
+                for (unsigned i = 0; i < h.count; i++) {
+                    buf[i].name[NAME - 1] = 0;
+                    put(buf[i].name, NULL, buf[i].off, buf[i].n, buf[i].sum);
+                }
+                pthread_rwlock_unlock(&s_lk);
+                at = total;
+                from_idx = 1;
+            }
+            free(buf);
+        }
+        fclose(fi);
     }
-    pthread_rwlock_unlock(&s_lk);
-    s_rfile = f;
+    if (!from_idx) {
+        pthread_rwlock_wrlock(&s_lk);
+        while (at + sizeof(Rec) <= total) {
+            Rec r;
+            if (fseek(f, (long)at, SEEK_SET) != 0 || fread(&r, 1, sizeof r, f) != sizeof r) break;
+            if (r.magic != MAGIC || r.size > total - at - sizeof r || !memchr(r.name, 0, NAME)) break;
+            put(r.name, NULL, (uint32_t)(at + sizeof r), r.size, r.sum);
+            at += sizeof r + r.size;
+        }
+        pthread_rwlock_unlock(&s_lk);
+        if (at == total && s_n > 0) save_idx((uint64_t)total);
+    }
+    s_file = f;
     s_written = s_n;
     s_end = (long)at;
-    printf("[dk] shaders.pak indexed %u records (%.1f MiB on disk, on-demand read)\n", s_n, (double)s_bytes / 1048576.0);
+    printf("[dk] shaders.pak indexed %u records (%.1f MiB on disk, %s)\n",
+           s_n, (double)s_bytes / 1048576.0, from_idx ? "fast idx" : "scanned");
     if (at < total) printf("[dk] shaders.pak: %u bytes at its end are not whole records: written over\n", (unsigned)(total - at));
 }
 
@@ -117,9 +165,11 @@ int dks_read(const char *name, void **p, size_t *n)
         memcpy(buf, e.p, e.n);
     } else {
         int ok = 0;
-        pthread_mutex_lock(&s_rfile_lk);
-        if (s_rfile && fseek(s_rfile, (long)e.off, SEEK_SET) == 0 && fread(buf, 1, e.n, s_rfile) == e.n) ok = 1;
-        pthread_mutex_unlock(&s_rfile_lk);
+        pthread_mutex_lock(&s_file_lk);
+        if (!s_file) s_file = fopen(s_path, "r+b");
+        if (!s_file) s_file = fopen(s_path, "rb");
+        if (s_file && fseek(s_file, (long)e.off, SEEK_SET) == 0 && fread(buf, 1, e.n, s_file) == e.n) ok = 1;
+        pthread_mutex_unlock(&s_file_lk);
         if (!ok || sum_of(buf, e.n) != e.sum) { free(buf); return 0; }
     }
     *p = buf;
@@ -137,14 +187,16 @@ static void write_rec(const char *name, const void *p, size_t n)   /* under s_fi
     strcpy(r.name, name);
     FILE *f = s_file;
     if (!f) {
-        f = fopen(s_path, s_end ? "r+b" : "wb");
-        if (f && s_batch) { setvbuf(f, NULL, _IOFBF, 1u << 18); s_file = f; }
+        f = fopen(s_path, s_end ? "r+b" : "w+b");
+        s_file = f;
         if (f && !s_end) s_end = fwrite(k_head, 1, sizeof k_head, f) == sizeof k_head ? (long)sizeof k_head : 0;
-        if (f && s_end) fseek(f, s_end, SEEK_SET);
     }
+    if (f && s_end) fseek(f, s_end, SEEK_SET);
     const int ok = f && s_end && fwrite(&r, 1, sizeof r, f) == sizeof r && fwrite(p, 1, n, f) == n;
-    if (ok) s_end += (long)(sizeof r + n);
-    if (f && (!s_batch || !ok || ++s_since >= 32)) { fclose(f); s_file = NULL; s_since = 0; }   /* (a failed one: the next starts again from s_end) */
+    if (ok) {
+        s_end += (long)(sizeof r + n);
+        if (++s_since >= 16 || !s_batch) { fflush(f); s_since = 0; }
+    }
     static int said;
     if (!ok && !said++) printf("[dk] shaders.pak could not be written: the shaders made now are not kept\n");
 }

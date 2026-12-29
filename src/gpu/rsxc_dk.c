@@ -675,7 +675,7 @@ static void dka_wake(void)   /* a job, or a record to write */
     static volatile LONG started;
     if (InterlockedCompareExchange(&started, 1, 0) == 0) {
         const char* e = getenv("DESNX_DK_ASYNC_THREADS");
-        int nthreads = e && *e ? atoi(e) : 2;
+        int nthreads = e && *e ? atoi(e) : 1;
         if (nthreads < 1) nthreads = 1;
         if (nthreads > 2) nthreads = 2;
         for (int i = 0; i < nthreads; i++) {
