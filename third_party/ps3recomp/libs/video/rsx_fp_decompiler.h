@@ -142,6 +142,11 @@ void rsx_fp_set_unnorm_units(u32 mask, const u32 dim[][3]);
  * BIASED), bit 8 says the format's channels are 16-bit. NULL clears. Set from
  * the textures bound at draw time, key the pipeline on it, reset after. */
 void rsx_fp_set_texel_ops(const u32* ops);
+/* Dynamic per-draw texel conversions via b1 uniform `uint4 rsx_texop[4]` and
+ * helper `rsx_apply_texop(v, o)` (eliminates texel_ops shader permutations so
+ * UE3 shaders can be pre-compiled offline without draw-time material state).
+ * Reset to 0 after the decompile call. */
+void rsx_fp_set_texel_ops_dynamic(int on);
 /* For the NEXT decompile call: clamp the first colour export's alpha to
  * [0, 1] (a per-title correction the engine applies by program; see
  * RSX_FP_SAT_ALPHA in rsx_draw_engine.c). Reset to 0 after. */

@@ -627,11 +627,17 @@ else()
             third_party/ps3recomp/libs/video/gpu/gpu_shader.c
             third_party/ps3recomp/libs/video/gpu/gpu_shader_spv.cpp
             third_party/ps3recomp/libs/video/gpu/gpu_shader_spv_edit.cpp
+            third_party/ps3recomp/libs/video/rsx_fp_decompiler.c
+            third_party/ps3recomp/libs/video/rsx_vp_decompiler.c
+            third_party/ps3recomp/libs/video/rsxcore/rsxc_shader.c
         )
         target_include_directories(drk_shader_pipe_host PRIVATE
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/include
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video/gpu
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video/rsxcore
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/runtime
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/runtime/platform
             ${CMAKE_SOURCE_DIR}/third_party/uam/source
             ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported

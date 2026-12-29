@@ -339,6 +339,14 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         unit_ser = dr ? dr->size_ser : 0;
         }
         memcpy(ts, unit, sizeof unit);
+        /* Per-unit texel ops (uint4 rsx_texop[4] at FPCB_TEXOP, 64 B inside
+         * VP_FPCB_STRIDE padding): sRGB gamma + biased normal-map expand. */
+        {
+            u32 texops[RSX_FP_UNITS];
+            for (int _u = 0; _u < RSX_FP_UNITS; _u++)
+                texops[_u] = dr ? rc_unit_texel_ops(&dr->tex[_u]) : 0u;
+            memcpy(&ts[FPCB_TEXOP * 4], texops, sizeof texops);
+        }
         /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. D3D12
          * has no fixed alpha test; guest FPs discard on it dynamically
          * (wave's colour wheel is a disc via alpha test -- without it the

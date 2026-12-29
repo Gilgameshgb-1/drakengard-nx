@@ -201,6 +201,7 @@ static int dk_file_read(const char* path, gpu_sc_blob* out)
 
 /* The cache's one file (dk_store.h), under the names the separate files had. Until 2026-12-23 each DKSH and each kept text
  * was a file of its own: those are read once more, at the first start with the one file, and stay where they are. */
+static int rc_dyn_texop_on(void);
 static u64 dk_ps_settings(void);   /* (below, with rc_be_ps_known) */
 static void dk_ps_note(u64 id, const char* text, size_t n, int keep);
 static volatile LONG s_dk_played;   /* 1: the start's screen is done, a read of the card is the game's */
@@ -775,12 +776,15 @@ static u64 dk_ps_key(const char* src, size_t n)   /* the DKSH's name, from the t
     char path[600];
     return dk_cache_file(GPU_SC_PS, src, n, NULL, gpu_spv_guest_layout(), path, sizeof path) ? strtoull(dk_name(path), NULL, 16) : 0;
 }
+static int rc_dyn_texop_on(void);
 static u64 dk_ps_settings(void)   /* what gives a text another DKSH, or a program another text, without another build */
 {
     const char* const scale = getenv("RSX_SCALE");
     u64 h = dk_ps_key("settings", 8);
     const int lean = dk_lean();
+    const int dyn_texop = rc_dyn_texop_on();
     h = dk_fnv(h, &lean, sizeof lean);
+    h = dk_fnv(h, &dyn_texop, sizeof dyn_texop);
     return scale ? dk_fnv(h, scale, strlen(scale)) : h;
 }
 static void dk_ps_note(u64 id, const char* text, size_t n, int keep)

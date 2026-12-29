@@ -707,11 +707,14 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                    fp_addr, gmask, emask, uops.shadow_mask, uops.unnorm_mask, sat_a);
         }
     }
-    rsx_fp_set_texel_ops(uops.has_texel_ops ? uops.texel_ops : NULL);
+    const int dyn_texop = rc_dyn_texop_on();
+    rsx_fp_set_texel_ops_dynamic(dyn_texop);
+    rsx_fp_set_texel_ops(!dyn_texop && uops.has_texel_ops ? uops.texel_ops : NULL);
     rsx_fp_set_shadow_units(uops.shadow_mask, uops.shadow_mask ? uops.shadow_funcs : NULL);
     rsx_fp_set_unnorm_units(uops.unnorm_mask, uops.unnorm_mask ? uops.unnorm_dim : NULL);
     rsx_fp_set_saturate_alpha(sat_a);
     int n = fp_build_hlsl(vm_base + off, exp32, cube_mask & 0xFFFFu, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    rsx_fp_set_texel_ops_dynamic(0);
     rsx_fp_set_texel_ops(NULL);
     rsx_fp_set_shadow_units(0, NULL);
     rsx_fp_set_unnorm_units(0, NULL);

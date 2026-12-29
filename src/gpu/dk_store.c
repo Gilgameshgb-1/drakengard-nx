@@ -8,14 +8,13 @@
 #include <unistd.h>
 
 #define NAME 24
-#define SLOTS (1u << 14)
+#define SLOTS (1u << 15)
 #define MOST_FILES (SLOTS / 4 * 3)
-#define MOST_BYTES (192u << 20)
 #define MAGIC 0x4B505344u          /* "DSPK" */
 static const char k_head[16] = "DSNX shaders 1\n";
 
 typedef struct { uint32_t magic, size; uint64_t sum; char name[NAME]; } Rec;
-typedef struct { char name[NAME]; const uint8_t *p; uint32_t n; } Ent;
+typedef struct { char name[NAME]; const uint8_t *p; uint32_t off, n; uint64_t sum; } Ent;
 
 static Ent s_ent[MOST_FILES];
 static uint16_t s_slot[SLOTS];     /* 1 + the entry */
@@ -24,11 +23,13 @@ static size_t s_bytes;
 static char s_path[640];
 static long s_end;                 /* where the next record goes; 0: no file yet */
 static FILE *s_file;               /* open between dks_batch(1) and (0) */
+static FILE *s_rfile;              /* read handle for on-disk entries (p == NULL) */
 static int s_batch, s_opened, s_defer;
 static unsigned s_written;         /* entries in the file, or given up; under s_file_lk */
 static int s_since;   /* s_since: records since the open; closed now and then, so that a console turned off keeps them */
 static pthread_rwlock_t s_lk = PTHREAD_RWLOCK_INITIALIZER;
 static pthread_mutex_t s_file_lk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_rfile_lk = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t sum_of(const uint8_t *p, size_t n)   /* FNV-1a, 8 bytes at a time */
 {
@@ -44,15 +45,17 @@ static unsigned slot_of(const char *name)   /* its slot, or the free one where i
     while (s_slot[i] && strcmp(s_ent[s_slot[i] - 1].name, name)) i = (i + 1) & (SLOTS - 1);
     return i;
 }
-static int put(const char *name, const uint8_t *p, size_t n)   /* p is kept; under the lock */
+static int put(const char *name, const uint8_t *p, uint32_t off, size_t n, uint64_t sum)   /* under the lock */
 {
-    if (strlen(name) >= NAME || s_n >= MOST_FILES || s_bytes + n > MOST_BYTES) return 0;
+    if (strlen(name) >= NAME || s_n >= MOST_FILES) return 0;
     const unsigned i = slot_of(name);
     if (s_slot[i]) return 0;
     Ent *e = &s_ent[s_n];
     strcpy(e->name, name);
     e->p = p;
+    e->off = off;
     e->n = (uint32_t)n;
+    e->sum = sum;
     s_slot[i] = (uint16_t)++s_n;
     s_bytes += n;
     return 1;
@@ -68,25 +71,30 @@ void dks_open(const char *dir)
     fseek(f, 0, SEEK_END);
     const long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint8_t *b = size > (long)sizeof k_head && size <= (long)MOST_BYTES ? (uint8_t *)malloc((size_t)size) : NULL;   /* (kept: the entries point into it) */
-    setvbuf(f, NULL, _IONBF, 0);
-    const size_t got = b ? fread(b, 1, (size_t)size, f) : 0;
-    fclose(f);
-    if (got < sizeof k_head || memcmp(b, k_head, sizeof k_head)) { free(b); return; }   /* (written anew from its start) */
+    char head[sizeof k_head];
+    if (size < (long)sizeof k_head || fread(head, 1, sizeof head, f) != sizeof head || memcmp(head, k_head, sizeof k_head)) {
+        fclose(f);
+        return;
+    }
+    /* Index records on-disk without loading the entire pak into RAM (supports
+     * 15,000+ precompiled UE3 shaders in <1.2 MiB RAM). Checksums are verified
+     * on demand in dks_read(). */
     size_t at = sizeof k_head;
+    const size_t total = (size_t)size;
     pthread_rwlock_wrlock(&s_lk);
-    while (at + sizeof(Rec) <= got) {
+    while (at + sizeof(Rec) <= total) {
         Rec r;
-        memcpy(&r, b + at, sizeof r);
-        if (r.magic != MAGIC || r.size > got - at - sizeof r || !memchr(r.name, 0, NAME) || sum_of(b + at + sizeof r, r.size) != r.sum)
-            break;
-        put(r.name, b + at + sizeof r, r.size);
+        if (fseek(f, (long)at, SEEK_SET) != 0 || fread(&r, 1, sizeof r, f) != sizeof r) break;
+        if (r.magic != MAGIC || r.size > total - at - sizeof r || !memchr(r.name, 0, NAME)) break;
+        put(r.name, NULL, (uint32_t)(at + sizeof r), r.size, r.sum);
         at += sizeof r + r.size;
     }
     pthread_rwlock_unlock(&s_lk);
+    s_rfile = f;
     s_written = s_n;
     s_end = (long)at;
-    if (at < got) printf("[dk] shaders.pak: %u bytes at its end are not whole records: written over\n", (unsigned)(got - at));
+    printf("[dk] shaders.pak indexed %u records (%.1f MiB on disk, on-demand read)\n", s_n, (double)s_bytes / 1048576.0);
+    if (at < total) printf("[dk] shaders.pak: %u bytes at its end are not whole records: written over\n", (unsigned)(total - at));
 }
 
 int dks_has(const char *name)
@@ -102,8 +110,19 @@ int dks_read(const char *name, void **p, size_t *n)
     const unsigned i = s_slot[slot_of(name)];
     const Ent e = i ? s_ent[i - 1] : (Ent){0};
     pthread_rwlock_unlock(&s_lk);
-    if (!i || !(*p = malloc(e.n ? e.n : 1))) return 0;   /* (an entry's bytes never move nor go) */
-    memcpy(*p, e.p, e.n);
+    if (!i) return 0;
+    uint8_t *buf = (uint8_t *)malloc(e.n ? e.n : 1);
+    if (!buf) return 0;
+    if (e.p) {
+        memcpy(buf, e.p, e.n);
+    } else {
+        int ok = 0;
+        pthread_mutex_lock(&s_rfile_lk);
+        if (s_rfile && fseek(s_rfile, (long)e.off, SEEK_SET) == 0 && fread(buf, 1, e.n, s_rfile) == e.n) ok = 1;
+        pthread_mutex_unlock(&s_rfile_lk);
+        if (!ok || sum_of(buf, e.n) != e.sum) { free(buf); return 0; }
+    }
+    *p = buf;
     *n = e.n;
     return 1;
 }
@@ -153,7 +172,7 @@ void dks_add(const char *name, const void *p, size_t n)
     if (!own) return;
     memcpy(own, p, n);
     pthread_rwlock_wrlock(&s_lk);
-    const int ok = put(name, own, n);
+    const int ok = put(name, own, 0, n, sum_of(own, n));
     pthread_rwlock_unlock(&s_lk);
     if (!ok) free(own);
     else if (!__atomic_load_n(&s_defer, __ATOMIC_ACQUIRE)) dks_flush();

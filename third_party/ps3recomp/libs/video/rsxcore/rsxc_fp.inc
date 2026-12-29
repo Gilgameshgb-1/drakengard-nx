@@ -302,6 +302,17 @@ static u32 rc_unit_texel_ops(const RcTexUnit* t)
     return gamma | (expand << 4) | (wide ? 0x100u : 0u);
 }
 
+static int rc_dyn_texop_on(void)
+{
+    static int on = -1;
+#ifdef __SWITCH__
+    PS3_KNOB(on, ps3_env_int("RSX_DYNAMIC_TEXOP", 1));
+#else
+    PS3_KNOB(on, ps3_env_int("RSX_DYNAMIC_TEXOP", 0));
+#endif
+    return on != 0;
+}
+
 static void dr_fp_unit_ops(const D3D12DrawRecord* dr, u32 used_units, FpUnitOps* out)
 {
     memset(out, 0, sizeof *out);
@@ -309,6 +320,7 @@ static void dr_fp_unit_ops(const D3D12DrawRecord* dr, u32 used_units, FpUnitOps*
     static int no_shadow = -1, no_unnorm = -1;
     if (no_shadow < 0) no_shadow = getenv("RSX_NO_SHADOW_CMP") ? 1 : 0;
     if (no_unnorm < 0) no_unnorm = getenv("RSX_NO_UNNORM") ? 1 : 0;
+    const int dyn_texop = rc_dyn_texop_on();
     u64 h = 0;
     for (u32 m = used_units & 0xFFFFu; m; m &= m - 1u) {
         const u32 u = (u32)__builtin_ctz(m);
@@ -331,12 +343,14 @@ static void dr_fp_unit_ops(const D3D12DrawRecord* dr, u32 used_units, FpUnitOps*
                 continue; /* shadow compare units do not run texel_ops */
             }
         }
-        const u32 ops = rc_unit_texel_ops(t);
-        if (ops) {
-            out->texel_ops[u] = ops;
-            out->has_texel_ops = 1;
-            if (!h) h = 14695981039346656037ull;
-            h = (h ^ ((u64)u << 16 | (u64)ops | 0x80000000ull)) * 1099511628211ull;
+        if (!dyn_texop) {
+            const u32 ops = rc_unit_texel_ops(t);
+            if (ops) {
+                out->texel_ops[u] = ops;
+                out->has_texel_ops = 1;
+                if (!h) h = 14695981039346656037ull;
+                h = (h ^ ((u64)u << 16 | (u64)ops | 0x80000000ull)) * 1099511628211ull;
+            }
         }
     }
     if (h) { h ^= h >> 29; out->hash = h ? h : 1ull; }

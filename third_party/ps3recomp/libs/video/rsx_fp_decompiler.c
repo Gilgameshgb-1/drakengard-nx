@@ -793,6 +793,7 @@ void rsx_fp_set_saturate_alpha(int on) { s_sat_alpha = on ? 1 : 0; }
  * rsx_fp_set_texel_ops in the header. */
 static u32 s_texop_mask;
 static u32 s_texop[16];
+static int s_texop_dynamic;
 
 void rsx_fp_set_texel_ops(const u32* ops)
 {
@@ -801,6 +802,11 @@ void rsx_fp_set_texel_ops(const u32* ops)
         s_texop[u] = ops ? ops[u] : 0;
         if (s_texop[u] & 0xFFu) s_texop_mask |= 1u << u;
     }
+}
+
+void rsx_fp_set_texel_ops_dynamic(int on)
+{
+    s_texop_dynamic = on ? 1 : 0;
 }
 
 void rsx_fp_set_shadow_units(u32 mask, const u8* funcs)
@@ -1344,13 +1350,22 @@ static int rsx_fp_decompile_internal(
                 memcpy(rhs, wrapped, sizeof rhs);
         }
         /* A unit with texel conversions returns its sample through
-         * rsx_texop<u> (gamma / biased expansion, emitted in the prologue). */
-        if (!bx2 && handled && rhs[0] && ((s_texop_mask >> tex_unit) & 1u) && !((s_shadow_mask >> tex_unit) & 1u) &&
+         * rsx_texop<u> (static) or rsx_apply_texop(..., rsx_texop[u/4].c)
+         * (dynamic b1 uniform, zero shader permutations). */
+        if (!bx2 && handled && rhs[0] && !((s_shadow_mask >> tex_unit) & 1u) &&
             (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL ||
              opcode == OP_TXD)) {
-            char wrapped[sizeof rhs];
-            if (snprintf(wrapped, sizeof wrapped, "rsx_texop%u(%s)", tex_unit, rhs) < (int)sizeof wrapped)
-                memcpy(rhs, wrapped, sizeof rhs);
+            if (s_texop_dynamic) {
+                static const char sw[4] = { 'x', 'y', 'z', 'w' };
+                char wrapped[sizeof rhs];
+                if (snprintf(wrapped, sizeof wrapped, "rsx_apply_texop(%s, rsx_texop[%u].%c)",
+                             rhs, tex_unit >> 2, sw[tex_unit & 3u]) < (int)sizeof wrapped)
+                    memcpy(rhs, wrapped, sizeof rhs);
+            } else if ((s_texop_mask >> tex_unit) & 1u) {
+                char wrapped[sizeof rhs];
+                if (snprintf(wrapped, sizeof wrapped, "rsx_texop%u(%s)", tex_unit, rhs) < (int)sizeof wrapped)
+                    memcpy(rhs, wrapped, sizeof rhs);
+            }
         }
 
         int has_dest = !(w0 & FP_OUT_NONE);

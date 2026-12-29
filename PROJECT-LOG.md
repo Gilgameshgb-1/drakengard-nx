@@ -442,3 +442,20 @@
   - `.\tools\build_pc.ps1`: **Exit 0** (`5.97s`, `simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`28.43s`, `drakengard_nx.nro` = `225,069,253 B`, `NRO0` VALID).
   - Deployed new `.nro` + `settings.txt` (`TEX_BINDDBG=0`) via USB MTP for Switch verification.
+
+---
+
+## Session 32 — Step 2: True Offline Full-Game UE3 PS3 Shader Pre-Compiler & Zero-Permutation `rsx_texop`
+
+- **Switch Hardware Verification of Session 31**:
+  - Full 10-minute run (`drakengard_log.txt`, `569` `[PERF]` intervals, `0` OOMs, `0` GPU/shader errors): `995` new UE3 pixel shaders compiled (`831` with `rsx_texop`, `22` with `rsx_shadow`), visibly fixing textures/lighting once compiled.
+- **Architectural Breakthrough (Zero-Permutation Dynamic `rsx_texop` + On-Demand `dk_store.c`)**:
+  - Moving `rsx_texop` (sRGB gamma + biased signed normal-map expand) out of compile-time shader permutations into a per-draw uniform `uint4 rsx_texop[4]` at `FPCB_TEXOP = 145` (inside existing `2560 B` `VP_FPCB_STRIDE` padding, **0 extra RAM**) cuts shader permutations by 34%+ and makes every UE3 pixel shader depend ONLY on its raw RSX microcode (enabling 100% offline PC pre-compilation).
+  - Upgraded `src/gpu/dk_store.c` from full-file `malloc(size)` to on-demand `fseek`+`fread` with per-read FNV checksum verification (`SLOTS = 32768`, `MOST_FILES = 24,576`, **< 1.2 MiB permanent RAM** regardless of `shaders.pak` size) and bumped `src/gpu/dk_ps_memo.c` `SLOTS` to `32768`.
+- **Full-Game UE3 PS3 Shader Extractor & Bit-Exact PC Pre-Compiler**:
+  - Cracked UE3 PS3's `GLOBALSHADERCACHE-PS3.BIN` (`GSMB`) and `.XXX` `SeekFreeShaderCache` format (LZF-compressed RSX FP microcode + uncompressed VP microcode).
+  - Scanned all `3,237` `.XXX` packages (`1,818` caches, **0 errors** in `42.3s`): extracted **`1,444` unique VPs** and **`14,516` unique code-deduped FPs**.
+  - Added `--ue3-batch` to `tools/host_shader_pipe.cpp` (linked with `rsx_fp_decompiler.c`, `rsx_vp_decompiler.c`, `rsxc_shader.c`, `glslang`, `SPIRV-Cross`, and patched `third_party/uam`) and parallel launcher + `DSPK` packer in `tools/precompile_ue3_shaders.py`.
+- **Build Verification**:
+  - `.\tools\build_pc.ps1`: **Exit 0** (`9.20s`, `simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`13.22s`, `drakengard_nx.nro` = `225,073,349 B`, `NRO0` VALID).

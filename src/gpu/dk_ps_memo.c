@@ -9,7 +9,7 @@
 extern void _start(void);
 
 typedef struct { uint64_t id, dksh, full; } One;
-#define SLOTS 8192u                 /* (a power of two; three quarters full at most) */
+#define SLOTS 32768u                /* (a power of two; three quarters full at most) */
 static One *s_t;                    /* id 0: free */
 static unsigned s_n;
 static uint64_t s_tag;              /* 0: off */

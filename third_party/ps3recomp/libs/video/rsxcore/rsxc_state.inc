@@ -40,6 +40,7 @@
 #define FPCB_ALPHA        16
 #define FPCB_K            17
 #define FPCB_KMAX         128
+#define FPCB_TEXOP        145   /* uint4 rsx_texop[4] = 64 B at offset 2320..2383 inside VP_FPCB_STRIDE */
 #define VP_FPCB_STRIDE    2560
 /* vp_fpcb draws a chunk (s_rc_fpcb): 1 << 11, 5 MB a parity half. */
 #define VP_FPCB_CHUNK_SHIFT 11
