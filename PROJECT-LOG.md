@@ -544,3 +544,9 @@
 - **RSX thread CPU optimization (`third_party/ps3recomp/libs/video/rsx_draw_engine.c`)**: Throttled static compressed `BC1/BC2/BC3` (`0x86..0x88`) texture re-hashing on `__SWITCH__` to every 16 frames (keeping `B8` video/font and uncompressed dynamic textures re-hashed every frame).
 - **Font investigation**: Verified dumped `512x512` `B8` SDF font atlas (`r8_512_1_f2182.png`) is 100% crisp and uncorrupted on CPU; verified `dod3_msdsp_biquad_a_hook` is active (`on=1 fast=1`); retained one-shot `font_vs.hlsl`/`font_ps.hlsl` + vertex dump on first `512x512 R8` draw.
 - **Verified**: `drk_deko3d_pc_test.exe` PASS (6/6), `build_pc.ps1` PASS (Exit 0), `build_nx.ps1` PASS (`18.4s`, `228,919,493 B`, `NRO0` VALID).
+
+### Battle SPU NEON Expansion (12 Safe SPU Region Modules)
+- Verified `spu_0013_at_01822700:abi` on Switch (`out/sd_pull/drakengard_log9.txt`): 0 crashes, 0 freezes, 3 PhysX SPU threads dropped from **66% -> 50% CPU**, battle FPS rose to **12.0–19.9 FPS** (`mean 50.2 ms, worst 68.7 ms`).
+- Enabled AArch64 NEON `--regions` on the remaining 4 pure PhysX battle SPU workloads (`spu_0016:abi`, `spu_0019:abi`, `spu_0021:abi`, `spu_0023:abi`) in `tools/lift_dod3.py` -> **12 total NEON SPU region modules** (keeping `spu_0001` EdgeZlib and `spu_ovl_msdsp_37000` un-regionalized for boot/audio safety).
+- Added `[de-title-b]` in `de_draw_buffer` (`src/gpu/rsx_deko3d_backend.c`) to inspect title-screen draws `d095..d096`.
+- Verified: `build_nx.ps1 -Jobs 4` PASS (`213.6s`, `230,205,637 B`, `NRO0` VALID).

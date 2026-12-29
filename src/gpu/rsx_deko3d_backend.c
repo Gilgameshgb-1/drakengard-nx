@@ -1728,35 +1728,15 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX &&
-                         s_de.tex[s_de.last_tex0].used &&
-                         s_de.tex[s_de.last_tex0].fmt == GPU_FORMAT_R8_UNORM &&
-                         s_de.tex[s_de.last_tex0].w == 512u && s_de.tex[s_de.last_tex0].h == 512u, 0)) {
-        static int s_font_dumped = 0;
-        if (!s_font_dumped) {
-            s_font_dumped = 1;
-            const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
-            nx_log("[de-font] f=%u pipe=%u v=%u i=%u st=%u nattr=%u(%u,%u,%u,%u) bl=%u(%#x,%#x) at=%u sten=%u dt=%u/%u\n",
-                   s_de.presents, s_de.cur_pipe, vertex_count, index_count, stride,
-                   pp->nattr, pp->attrs[0], pp->attrs[1], pp->attrs[2], pp->attrs[3],
-                   pp->blend_en, pp->sf_rgb, pp->df_rgb, pp->alpha_en, pp->stencil_en, pp->depth_en, pp->depth_wr);
-            if (pp->dbg_vs) {
-                FILE* fv = fopen("sdmc:/switch/drakengard-nx/SD_LOG/font_vs.hlsl", "wb");
-                if (fv) { fwrite(pp->dbg_vs, 1, strlen(pp->dbg_vs), fv); fclose(fv); }
-            }
-            if (pp->dbg_ps) {
-                FILE* fp = fopen("sdmc:/switch/drakengard-nx/SD_LOG/font_ps.hlsl", "wb");
-                if (fp) { fwrite(pp->dbg_ps, 1, strlen(pp->dbg_ps), fp); fclose(fp); }
-            }
-            if (vertices && stride == 64u) {
-                const uint32_t nv = vertex_count < 8u ? vertex_count : 8u;
-                for (uint32_t k = 0; k < nv; k++) {
-                    const float* f = (const float*)((const uint8_t*)vertices + k * 64u);
-                    nx_log("[de-font-v%u] a0=(%.2f,%.2f,%.2f,%.2f) a1=(%.3f,%.3f,%.3f,%.3f) a2=(%.2f,%.2f,%.2f,%.2f) a3=(%.2f,%.2f,%.2f,%.2f)\n",
-                           k, f[0],f[1],f[2],f[3], f[4],f[5],f[6],f[7], f[8],f[9],f[10],f[11], f[12],f[13],f[14],f[15]);
-                }
-            }
-        }
+    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 85u && s_de.draws_this_frame <= 110u, 0)) {
+        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
+                          ? &s_de.tex[s_de.last_tex0] : NULL;
+        const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
+        nx_log("[de-title] d%03u pipe=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) nattr=%u(%u,%u,%u,%u) bl=%u(%#x,%#x) at=%u sten=%u dt=%u/%u\n",
+               s_de.draws_this_frame, s_de.cur_pipe, vertex_count, index_count, stride,
+               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
+               pp->nattr, pp->attrs[0], pp->attrs[1], pp->attrs[2], pp->attrs[3],
+               pp->blend_en, pp->sf_rgb, pp->df_rgb, pp->alpha_en, pp->stencil_en, pp->depth_en, pp->depth_wr);
     }
 }
 
@@ -1831,6 +1811,16 @@ static void de_draw_buffer(void* user, rsx_topology topology, u32 buffer,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
+    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 85u && s_de.draws_this_frame <= 110u, 0)) {
+        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
+                          ? &s_de.tex[s_de.last_tex0] : NULL;
+        const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
+        nx_log("[de-title-b] d%03u pipe=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) nattr=%u(%u,%u,%u,%u) bl=%u(%#x,%#x) at=%u sten=%u dt=%u/%u\n",
+               s_de.draws_this_frame, s_de.cur_pipe, vertex_count, index_count, stride,
+               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
+               pp->nattr, pp->attrs[0], pp->attrs[1], pp->attrs[2], pp->attrs[3],
+               pp->blend_en, pp->sf_rgb, pp->df_rgb, pp->alpha_en, pp->stencil_en, pp->depth_en, pp->depth_wr);
+    }
 }
 
 static void de_clear_color(void* user, u32 surface, const float rgba[4])
@@ -1953,9 +1943,9 @@ static void de_present(void* user, u32 surface)
     s_de.presents++;
     if (s_de.presents == 1 || (s_de.presents % 300) == 0)
         gpu_dk_report(s_de.dev, s_de.presents);
-    if (s_de.draws_this_frame >= 60u) {
+    if (s_de.draws_this_frame >= 94u && s_de.draws_this_frame <= 110u) {
         s_de.scene_frames++;
-        s_de.ui_dump_frame = (s_de.scene_frames == 60u) ? 1 : 0;
+        s_de.ui_dump_frame = (s_de.scene_frames == 30u) ? 1 : 0;
     } else {
         s_de.ui_dump_frame = 0;
     }
