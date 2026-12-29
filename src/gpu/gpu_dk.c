@@ -3186,6 +3186,13 @@ static void bind_textures(gpu_cmd* c)
                     found = 1;
                 }
             }
+            for (uint32_t q = 0; q < l->desc.nslots && !found; q++) {
+                const gpu_layout_slot* ss = &l->desc.slot[q];
+                if (ss->kind == GPU_SLOT_TABLE_SAMPLER && c->table[q].v && l->stages[q] == l->stages[s] && j < ss->count) {
+                    smp = (uint32_t)(c->table[q].v & 0xFFFFFFFFu) - 1 + j;
+                    found = 1;
+                }
+            }
             for (uint32_t q = 0; q < l->desc.nstatic && !found; q++)
                 if (l->desc.statics[q].reg == reg) { smp = l->static_desc[q]; found = 1; }
             if (!found && l->desc.nstatic == 1) smp = l->static_desc[0];

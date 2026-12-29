@@ -474,3 +474,15 @@
 - **Build Verification**:
   - `.\tools\build_pc.ps1`: **Exit 0** (`5.75s`, `simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4 -Reconfigure`: **Exit 0** (`drakengard_nx.nro` = `228,325,573 B`, `NRO0` VALID; all 7 `spu_regions.c.obj` compiled and linked).
+
+
+### Session Update — `rsx_draw_engine` Native `deko3D` Backend (`src/gpu/rsx_deko3d_backend.c`)
+- **Architectural Pivot**: Replaced `demons-souls-nx`'s forward-renderer `rsxcore` (`rsxc_dk.c`) as the default Switch RSX frontend with `soyjxck/dod3-recomp`'s UE3-proven `rsx_draw_engine.c` + `rsx_dispatch.c` + `rsx_vertex_compact.c` running directly over our native `deko3D` GPU layer (`gpu_dk.c` + `gpu_dk_sc.cpp` + `dk_store.c`).
+- **Key Changes**:
+  - Added `src/gpu/rsx_deko3d_backend.c` implementing `rsx_draw_backend` (textures, MRT color targets, `surface_view`, `color_snapshot`, `depth_snapshot`, 1024-entry occlusion query pool + readback, two-sided stencil + per-MRT blend/write masks, scissored `clear_color_rect` / `clear_depth_stencil_rect`, `uam` mutex-guarded shader compilation with `de2:` `dk_store.c` caching, and swapchain blit present).
+  - Wired `RSX_DRAW_ENGINE=1` (default ON; `RSX_DRAW_ENGINE=0` falls back to legacy `rsxc_dk.c`) in `src/game_boot.cpp` with `rsx_deko3d_backend_register()`, `rsx_view_constants_set(0, 5)`, `rsx_draw_engine_init(1280, 720)`, and `rsx_draw_engine_present()`.
+  - Updated `src/gpu/gpu_dk.c` sampler-table matching so VS textures `t16..t19` cleanly pair with VS samplers `s0..s3` by stage visibility.
+  - Defaulted `eng_pipe_nthreads()` in `third_party/ps3recomp/libs/video/rsx_draw_engine.c` to `1` on `__SWITCH__` (single-threaded `uam` GLSL frontend; avoids starving PPU/SPU cores).
+- **Verification**:
+  - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,493,509 B`, `NRO0` VALID).

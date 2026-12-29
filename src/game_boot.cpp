@@ -65,10 +65,15 @@ int cellGcm_take_flip_pending(void);
 void cellGcm_rsx_process_fifo(void);
 unsigned cellGcm_flip_request_count(void);
 
-/* deko3D RSX backend (rsx_out.c -> rsxc_dk.c) */
+/* deko3D RSX backend (rsx_out.c -> rsxc_dk.c, or rsx_draw_engine -> rsx_deko3d_backend.c) */
 int rsx_out_backend_init(uint32_t width, uint32_t height, const char* title);
 void rsx_out_backend_present(void);
 void rsx_out_backend_shutdown(void);
+void rsx_deko3d_backend_register(void);
+int rsx_draw_engine_init(uint32_t width, uint32_t height);
+void rsx_draw_engine_present(void);
+void rsx_draw_engine_shutdown(void);
+void rsx_view_constants_set(int first, int translation);
 }
 
 extern "C" int g_sys_process_exit_called;
@@ -280,12 +285,28 @@ extern "C" int drk_game_boot()
     nx_log_drain();
 
     /* --- deko3D RSX backend on this (frame-clock / main) thread --- */
-    const int rsx_rc = rsx_out_backend_init(1280, 720, "Drakengard 3 NX");
-    nx_log("[boot] rsx_out_backend_init rc=%d\n", rsx_rc);
+    /* RSX_DRAW_ENGINE=1 (default): dod3-recomp's UE3 rsx_draw_engine.c over native deko3D.
+     * RSX_DRAW_ENGINE=0: fallback to legacy rsxcore (rsxc_dk.c). */
+    const char* de_env = getenv("RSX_DRAW_ENGINE");
+    const bool use_draw_engine = !(de_env && de_env[0] == '0');
+    int rsx_rc = 0;
+    if (use_draw_engine) {
+        rsx_deko3d_backend_register();
+        rsx_view_constants_set(0, 5);   /* UE3 PS3 view-proj constants (dod3-recomp) */
+        rsx_rc = rsx_draw_engine_init(1280, 720);
+        nx_log("[boot] rsx_draw_engine_init (deko3D) rc=%d\n", rsx_rc);
+    } else {
+        rsx_rc = rsx_out_backend_init(1280, 720, "Drakengard 3 NX");
+        nx_log("[boot] rsx_out_backend_init (rsxcore) rc=%d\n", rsx_rc);
+    }
     if (rsx_rc != 0) {
         nx_log("[boot] FAIL: deko3D RSX backend init\n");
         return -4;
     }
+    auto do_present = [use_draw_engine]() {
+        if (use_draw_engine) rsx_draw_engine_present();
+        else rsx_out_backend_present();
+    };
 
     /* --- guest main thread --- */
     pthread_attr_t attr;
@@ -321,7 +342,7 @@ extern "C" int drk_game_boot()
              * produces a horizontal tear line in the top ~10% of the frame. */
             cellGcm_rsx_process_fifo();
             if (cellGcm_take_flip_pending()) {
-                rsx_out_backend_present();
+                do_present();
                 last_flip = cellGcm_flip_request_count();
                 frames++;
             }
@@ -334,18 +355,18 @@ extern "C" int drk_game_boot()
 
         cellGcm_rsx_process_fifo();
         if (cellGcm_take_flip_pending()) {
-            rsx_out_backend_present();
+            do_present();
             last_flip = cellGcm_flip_request_count();
             frames++;
         }
         const unsigned fc = cellGcm_flip_request_count();
         if (fc != last_flip) {
-            rsx_out_backend_present();
+            do_present();
             last_flip = fc;
             frames++;
         } else if (fc == 0 && (now - last_boot_present) >= 16667) {
             last_boot_present = now;
-            rsx_out_backend_present();
+            do_present();
         }
         {
             struct timespec ts = { 0, 1000000 };   /* 1 ms poll for low-latency FIFO drain */

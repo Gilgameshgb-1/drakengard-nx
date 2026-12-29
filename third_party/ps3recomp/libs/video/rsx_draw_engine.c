@@ -3921,12 +3921,17 @@ static int eng_pipe_nthreads(void)
     if (n <= 0) {
 #if defined(_WIN32)
         SYSTEM_INFO si; GetSystemInfo(&si); n = (int)si.dwNumberOfProcessors - 2;
+        if (n < 2) n = 2;
+#elif defined(__SWITCH__)
+        /* Switch deko3D uam GLSL frontend is single-threaded; 1 async worker
+         * avoids starving PPU/SPU threads on 3-4 Cortex-A57 cores. */
+        n = 1;
 #elif defined(PS3RECOMP_HOST_CONSOLE)
-        n = ps3_console_cpu_count() / 3;   /* the title's own threads want the rest */
+        n = 1;
 #else
         n = (int)sysconf(_SC_NPROCESSORS_ONLN) - 2;
-#endif
         if (n < 2) n = 2;
+#endif
     }
     if (n < 1) n = 1;
     if (n > PJ_MAX_THREADS) n = PJ_MAX_THREADS;

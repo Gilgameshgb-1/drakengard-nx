@@ -403,6 +403,10 @@ src/game/archive_native.cpp
     add_library(drk_gpu OBJECT
         src/gpu/gpu_dk.c
         src/gpu/rsxc_dk.c
+        src/gpu/rsx_deko3d_backend.c
+        third_party/ps3recomp/libs/video/rsx_draw_engine.c
+        third_party/ps3recomp/libs/video/rsx_dispatch.c
+        third_party/ps3recomp/libs/video/rsx_vertex_compact.c
         src/gpu/gpu_dk_sc.cpp
         src/gpu/dk_store.c
         src/gpu/dk_ps_memo.c
