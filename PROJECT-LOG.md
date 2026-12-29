@@ -486,3 +486,19 @@
 - **Verification**:
   - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,493,509 B`, `NRO0` VALID).
+
+
+### Session Update — Local PC Self-Verifying `deko3D` Test Harness (`drk_deko3d_pc_test`) & `rsx_deko3d_backend` Visual Fixes
+- **Keyless Local PC Test Harness (`tools/pc_deko3d_test.cpp`)**:
+  - Built `drk_deko3d_pc_test.exe` (inside `build/pc-shader-pipe`, zero Switch keys or emulators required) linking real `rsx_draw_engine.c` + `rsx_deko3d_backend.c` + `dk_store.c` + `glslang` + `SPIRV-Cross` + in-process `third_party/uam` Maxwell codegen against a strict validating `gpu_dk` mock.
+  - All 6 suites PASS (`dksh_valid=15, dksh_fail=0, pipes=12, draws=4, presents=2, assert_fail=0`): blit DKSH, PS3 `A8R8G8B8` crossbar swizzle, MRT masks + two-sided stencil + depth bias/bounds, VS `t16..t19` ↔ `s0..s3` sampler pairing, scissored shadow-map clears + snapshots + occlusion queries, 10 real extracted Drakengard 3 UE3 VP/FP shaders → valid `DKSH`, and end-to-end RSX FIFO clear + `fifo_flip` → present.
+- **Visual Bugs Caught & Fixed in `src/gpu/rsx_deko3d_backend.c`**:
+  - Fixed `de_remap_swizzle` channel order: `rsx_texture_component_remap` outputs `[A, R, G, B]` while `GPU_SWIZZLE(r,g,b,a)` expects `(R, G, B, A)` with explicit `GPU_SWZ_*` mapping (eliminating full-screen channel rotation).
+  - Fixed MRT `color_mask_mrt` nibble shift (`t * 4u`, bits `0..3 = A,R,G,B`), `blend_mrt` bit mask (`rs->blend_mrt & 0xEu`), and `color_mask` byte-nonzero check.
+  - Enabled `depth_bias_mask = 0x7u`, 16-bit depth-bias scaling (`units * 256.0f`), and per-pipeline `depth_bounds_test` with NaN clamping (`depth_bounds_max = 1.0f` default).
+- **Offline `de2:` Pre-Compiler**:
+  - Added `--de2-batch` to `tools/host_shader_pipe.cpp` and `--mode de2` to `tools/precompile_ue3_shaders.py` using `rsx_draw_engine`'s exact `rsx_vp_decompile_compact_ex` + `rsx_fp_decompile_buffered_ex` + `de2:` cache key.
+- **Verification**:
+  - `drk_deko3d_pc_test.exe`: **Exit 0** (`assert_fail=0, dksh_fail=0`).
+  - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,493,509 B`, `NRO0` VALID).

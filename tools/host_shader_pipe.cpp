@@ -26,6 +26,7 @@
 #endif
 
 #include "rsx_fp_decompiler.h"
+#include "rsx_vp_decompiler.h"
 #include "rsxc_shader.h"
 
 extern "C" {
@@ -107,10 +108,39 @@ static gpu_layout_desc make_rsx_layout() {
     return ld;
 }
 
-static int compile_hlsl_str(gpu_sc_stage stage, const std::string& hlsl, const char* name,
-                            bool emit_dksh, bool mul_zero, std::vector<uint8_t>& out_bytes,
-                            std::string& err_out) {
-    const gpu_layout_desc layout = make_rsx_layout();
+static gpu_layout_desc make_de2_layout() {
+    gpu_layout_desc ld{};
+    ld.flags = GPU_LAYOUT_VERTEX_INPUT;
+    ld.nslots = 6;
+    ld.slot[0] = gpu_layout_slot{ GPU_SLOT_CB,            0,  0, GPU_VIS_VERTEX };
+    ld.slot[1] = gpu_layout_slot{ GPU_SLOT_TABLE_TEX,     0, 16, GPU_VIS_PIXEL  };
+    ld.slot[2] = gpu_layout_slot{ GPU_SLOT_CB,            1,  0, GPU_VIS_PIXEL  };
+    ld.slot[3] = gpu_layout_slot{ GPU_SLOT_TABLE_SAMPLER, 0, 16, GPU_VIS_PIXEL  };
+    ld.slot[4] = gpu_layout_slot{ GPU_SLOT_TABLE_TEX,    16,  4, GPU_VIS_VERTEX };
+    ld.slot[5] = gpu_layout_slot{ GPU_SLOT_TABLE_SAMPLER, 0,  4, GPU_VIS_VERTEX };
+    return ld;
+}
+
+static uint64_t de2_cache_key(gpu_sc_stage stage, const char* src, size_t n) {
+    static const char k_ver[] = "de2: rsx_draw_engine deko3d v1;";
+    uint64_t h = 14695981039346656037ull;
+    const auto fnv = [](uint64_t cur, const void* p, size_t len) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < len; i++) cur = (cur ^ b[i]) * 1099511628211ull;
+        return cur;
+    };
+    h = fnv(h, k_ver, sizeof(k_ver) - 1);
+    const uint32_t st = static_cast<uint32_t>(stage);
+    h = fnv(h, &st, sizeof(st));
+    h = fnv(h, src, n);
+    if (!h) h = 1;
+    return h;
+}
+
+static int compile_hlsl_str_layout(gpu_sc_stage stage, const std::string& hlsl, const char* name,
+                                   const gpu_layout_desc& layout,
+                                   bool emit_dksh, bool mul_zero, std::vector<uint8_t>& out_bytes,
+                                   std::string& err_out) {
     gpu_sc_blob spv{};
     char msg[1024] = {0};
     const int sc_rc = gpu_sc_compile_layout(
@@ -260,6 +290,10 @@ static void drop_alpha_test(char* hlsl) {
     }
 }
 
+static int compile_hlsl_str(gpu_sc_stage stage, const std::string& hlsl, const char* name,
+                            bool emit_dksh, bool mul_zero, std::vector<uint8_t>& out_bytes,
+                            std::string& err_out);
+
 static int run_ue3_batch(const char* stage_str, const char* list_path, const char* out_dir) {
     const bool is_ps = std::strcmp(stage_str, "ps") == 0;
     const bool is_vs = std::strcmp(stage_str, "vs") == 0;
@@ -354,6 +388,107 @@ static int run_ue3_batch(const char* stage_str, const char* list_path, const cha
     return 0;
 }
 
+static int compile_hlsl_str(gpu_sc_stage stage, const std::string& hlsl, const char* name,
+                            bool emit_dksh, bool mul_zero, std::vector<uint8_t>& out_bytes,
+                            std::string& err_out) {
+    return compile_hlsl_str_layout(stage, hlsl, name, make_rsx_layout(), emit_dksh, mul_zero, out_bytes, err_out);
+}
+
+static int run_de2_batch(const char* stage_str, const char* list_path, const char* out_dir) {
+    const bool is_ps = std::strcmp(stage_str, "ps") == 0;
+    const bool is_vs = std::strcmp(stage_str, "vs") == 0;
+    if (!is_ps && !is_vs) return 2;
+
+    std::ifstream lf(list_path);
+    if (!lf) { std::fprintf(stderr, "Cannot open list: %s\n", list_path); return 1; }
+
+    std::filesystem::create_directories(out_dir);
+    const gpu_layout_desc layout = make_de2_layout();
+    std::vector<uint8_t> pad(RSX_FP_MAX_BYTES, 0);
+    std::vector<char> hlsl_buf(1 << 20);
+    std::unordered_set<uint64_t> seen_keys;
+    uint32_t ok = 0, skip = 0, fail = 0;
+
+    std::string line;
+    while (std::getline(lf, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line.empty()) continue;
+
+        std::ifstream f(line, std::ios::binary);
+        if (!f) { fail++; continue; }
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (raw.size() < 16) { fail++; continue; }
+
+        if (is_ps) {
+            std::memset(pad.data(), 0, pad.size());
+            const size_t cp = raw.size() < pad.size() ? raw.size() : pad.size();
+            std::memcpy(pad.data(), raw.data(), cp);
+            const uint64_t sh = rsx_fp_structural_hash(pad.data(), RSX_FP_MAX_BYTES, 1469598103934665603ull);
+            const int sat_a = (sh == 0x1a9b74dc1afc2a84ull) ? 1 : 0;
+
+            for (uint32_t ctrl : { 0x40u, 0x00u }) {
+                rsx_fp_set_texel_ops(nullptr);
+                rsx_fp_set_shadow_units(0, nullptr);
+                rsx_fp_set_unnorm_units(0, nullptr);
+                rsx_fp_set_saturate_alpha(sat_a);
+                uint32_t nconst = 0;
+                const int n = rsx_fp_decompile_buffered_ex(pad.data(), RSX_FP_MAX_BYTES, ctrl, 0,
+                                                           hlsl_buf.data(), (uint32_t)hlsl_buf.size(), &nconst);
+                rsx_fp_set_saturate_alpha(0);
+                if (n <= 0) { if (ctrl == 0x40u) fail++; continue; }
+
+                const size_t hlen = std::strlen(hlsl_buf.data());
+                const uint64_t key = de2_cache_key(GPU_SC_PS, hlsl_buf.data(), hlen);
+                if (!seen_keys.insert(key).second) { skip++; continue; }
+
+                char fname[64];
+                std::snprintf(fname, sizeof fname, "%016llx.dksh", (unsigned long long)key);
+                const std::filesystem::path outp = std::filesystem::path(out_dir) / fname;
+                if (std::filesystem::exists(outp)) { skip++; continue; }
+
+                std::vector<uint8_t> dksh;
+                std::string err;
+                if (compile_hlsl_str_layout(GPU_SC_PS, std::string(hlsl_buf.data(), hlen), fname,
+                                            layout, true, false, dksh, err) == 0) {
+                    std::ofstream ofs(outp, std::ios::binary);
+                    ofs.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
+                    if (ofs) ok++; else fail++;
+                } else {
+                    fail++;
+                }
+            }
+        } else {
+            rsx_vp_input_analysis vpa{};
+            rsx_vp_analyze_inputs(raw.data(), static_cast<uint32_t>(raw.size()), &vpa);
+            const uint32_t imask = vpa.exact ? vpa.input_mask : 0xFFFFu;
+            const int n = rsx_vp_decompile_compact_ex(raw.data(), static_cast<uint32_t>(raw.size()),
+                                                      0, imask, hlsl_buf.data(), static_cast<uint32_t>(hlsl_buf.size()));
+            if (n <= 0) { fail++; continue; }
+            const size_t hlen = std::strlen(hlsl_buf.data());
+            const uint64_t key = de2_cache_key(GPU_SC_VS, hlsl_buf.data(), hlen);
+            if (!seen_keys.insert(key).second) { skip++; continue; }
+
+            char fname[64];
+            std::snprintf(fname, sizeof fname, "%016llx.dksh", (unsigned long long)key);
+            const std::filesystem::path outp = std::filesystem::path(out_dir) / fname;
+            if (std::filesystem::exists(outp)) { skip++; continue; }
+
+            std::vector<uint8_t> dksh;
+            std::string err;
+            if (compile_hlsl_str_layout(GPU_SC_VS, std::string(hlsl_buf.data(), hlen), fname,
+                                        layout, true, false, dksh, err) == 0) {
+                std::ofstream ofs(outp, std::ios::binary);
+                ofs.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
+                if (ofs) ok++; else fail++;
+            } else {
+                fail++;
+            }
+        }
+    }
+    std::printf("DE2_BATCH_DONE stage=%s ok=%u skip=%u fail=%u\n", stage_str, ok, skip, fail);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -369,6 +504,9 @@ int main(int argc, char** argv) {
 
     if (argc == 5 && std::strcmp(argv[1], "--ue3-batch") == 0) {
         return run_ue3_batch(argv[2], argv[3], argv[4]);
+    }
+    if (argc == 5 && std::strcmp(argv[1], "--de2-batch") == 0) {
+        return run_de2_batch(argv[2], argv[3], argv[4]);
     }
 
     bool emit_dksh = false;

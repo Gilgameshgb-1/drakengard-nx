@@ -194,9 +194,11 @@ def write_pak(out_path: Path, dksh_dir: Path, merge_pak: str = ""):
 
 
 def run_batch_worker(args_tuple):
-    pipe, stage, list_file, dksh_dir = args_tuple
-    r = subprocess.run([pipe, "--ue3-batch", stage, str(list_file), str(dksh_dir)],
-                       capture_output=True, text=True)
+    pipe, mode_flag, stage, list_file, dksh_dir = args_tuple
+    env = os.environ.copy()
+    env["PATH"] = r"C:\mingw64\bin;" + env.get("PATH", "")
+    r = subprocess.run([pipe, mode_flag, stage, str(list_file), str(dksh_dir)],
+                       capture_output=True, text=True, env=env)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
 
@@ -205,6 +207,7 @@ def main():
     ap.add_argument("--cooked", default=str(ROOT / "game_files" / "PS3_GAME" / "USRDIR" / "SQEX03GAME" / "COOKEDPS3"))
     ap.add_argument("--dump-dir", default=str(ROOT / "build" / "ue3_shaders"))
     ap.add_argument("--pipe", default=str(ROOT / "build" / "pc-shader-pipe" / "drk_shader_pipe_host.exe"))
+    ap.add_argument("--mode", choices=("ue3", "de2"), default="ue3")
     ap.add_argument("--out-pak", default="")
     ap.add_argument("--merge-pak", default="")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 8)
@@ -247,7 +250,8 @@ def main():
         if args.scan_only:
             return 0
 
-    dksh_dir = out_dir / "dksh"
+    mode_flag = "--de2-batch" if args.mode == "de2" else "--ue3-batch"
+    dksh_dir = out_dir / ("dksh_de2" if args.mode == "de2" else "dksh")
     dksh_dir.mkdir(parents=True, exist_ok=True)
     lists_dir = out_dir / "lists"
     lists_dir.mkdir(parents=True, exist_ok=True)
@@ -264,7 +268,7 @@ def main():
         for idx, ch in enumerate(chunks):
             lf = lists_dir / f"{stage}_{idx:02d}.txt"
             lf.write_text("\n".join(ch))
-            tasks.append((args.pipe, stage, lf, dksh_dir))
+            tasks.append((args.pipe, mode_flag, stage, lf, dksh_dir))
         print(f"[ue3] Compiling {len(files)} {stage.upper()} across {n_workers} workers...")
         with cf.ThreadPoolExecutor(max_workers=n_workers) as ex:
             for idx, (rc, out, err) in enumerate(ex.map(run_batch_worker, tasks)):

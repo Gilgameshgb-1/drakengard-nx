@@ -3,7 +3,7 @@
  * UE3-proven rsx_draw_engine.c (implements rsx_draw_backend over gpu_dk.c +
  * gpu_dk_sc.cpp + dk_store.c).
  */
-#if defined(__SWITCH__) && defined(PS3RECOMP_RSX_HAL)
+#if (defined(__SWITCH__) || defined(DRK_PC_DEKO3D_TEST)) && defined(PS3RECOMP_RSX_HAL)
 
 #include "rsx_draw_engine.h"
 #include "rsx_texture_formats.h"
@@ -13,8 +13,19 @@
 #include "gpu_shader.h"
 #include "gpu_shader_spv.h"
 #include "dk_store.h"
+#ifdef __SWITCH__
 #include "platform/nx_log.h"
 #include "platform/nx_paths.h"
+#else
+#include <direct.h>
+#include <stdarg.h>
+#include <stdio.h>
+#define mkdir(p, m) _mkdir(p)
+#define NX_SHADER_CACHE_DIR "build/pc_de_cache"
+static void nx_log(const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
+}
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +86,7 @@ typedef struct {
     gpu_pipeline pipe;
     uint32_t     stride;
     uint32_t     nattr;
+    uint8_t      depth_bounds_test;
 } DePipe;
 
 typedef struct {
@@ -145,6 +157,8 @@ typedef struct {
     uint32_t       cur_ds;
     int            targets_dirty;
     uint32_t       cur_pipe;
+    float          depth_bounds_min;
+    float          depth_bounds_max;
     uint64_t       last_vs_cb_va;
     int            last_vs_cb_valid;
     uint32_t       draws_this_frame;
@@ -200,11 +214,25 @@ static gpu_format de_fmt(rsx_be_format f)
     }
 }
 
+static uint32_t de_swz_sel(u8 sel)
+{
+    switch (sel) {
+    case 0:             return GPU_SWZ_R;
+    case 1:             return GPU_SWZ_G;
+    case 2:             return GPU_SWZ_B;
+    case 3:             return GPU_SWZ_A;
+    case RSX_REMAP_ONE: return GPU_SWZ_ONE;
+    default:            return GPU_SWZ_ZERO;
+    }
+}
+
 static uint32_t de_remap_swizzle(uint32_t remap, uint32_t rsx_fmt)
 {
-    u8 out[4];
-    rsx_texture_component_remap(remap, rsx_fmt & 0x9Fu, out);
-    return GPU_SWIZZLE(out[0], out[1], out[2], out[3]);
+    /* rsx_texture_component_remap writes [A, R, G, B]; GPU_SWIZZLE takes (R, G, B, A). */
+    u8 sel[4];
+    rsx_texture_component_remap(remap, rsx_fmt & 0x9Fu, sel);
+    return GPU_SWIZZLE(de_swz_sel(sel[1]), de_swz_sel(sel[2]),
+                       de_swz_sel(sel[3]), de_swz_sel(sel[0]));
 }
 
 static uint8_t de_blend_factor(uint32_t f, int is_alpha)
@@ -463,6 +491,7 @@ static int de_init(void* user, u32 width, u32 height)
 {
     (void)user;
     memset(&s_de, 0, sizeof s_de);
+    s_de.depth_bounds_max = 1.0f;
     pthread_mutex_init(&s_de.sh_lk, NULL);
     s_de.win_w = width ? width : 1280u;
     s_de.win_h = height ? height : 720u;
@@ -1002,6 +1031,7 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
         else d.cull = (rs->cull_face == 0x0404u || rs->cull_face == 0x0408u) ? GPU_CULL_FRONT : GPU_CULL_BACK;
         d.front_ccw = (rs->front_face == 0x0901u) ? 1u : 0u;
         d.depth_clip = rs->depth_clamp ? 0u : 1u;
+        d.depth_bias_mask = 0x7u;
         d.depth_test = rs->depth_test ? 1u : 0u;
         d.depth_write = rs->depth_write ? 1u : 0u;
         d.depth_func = de_cmp(rs->depth_func);
@@ -1032,25 +1062,26 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
         d.blend.dst_alpha = de_blend_factor(rs->df_a, 1);
         d.blend.op_alpha  = de_blend_op(rs->eq_a);
 
-        /* Convert RSX color_mask (0x01000000 A, 0x00010000 R, 0x00000100 G, 0x00000001 B) */
+        /* nv40 COLOR_MASK: B [0:7], G [8:15], R [16:23], A [24:31], any bit set. */
         const uint32_t cm = rs->color_mask;
         uint8_t wm0 = 0;
-        if (cm & 0x00010000u) wm0 |= GPU_WRITE_R;
-        if (cm & 0x00000100u) wm0 |= GPU_WRITE_G;
-        if (cm & 0x00000001u) wm0 |= GPU_WRITE_B;
-        if (cm & 0x01000000u) wm0 |= GPU_WRITE_A;
+        if ((cm >> 16) & 0xFFu) wm0 |= GPU_WRITE_R;
+        if ((cm >>  8) & 0xFFu) wm0 |= GPU_WRITE_G;
+        if ((cm >>  0) & 0xFFu) wm0 |= GPU_WRITE_B;
+        if ((cm >> 24) & 0xFFu) wm0 |= GPU_WRITE_A;
         d.blend.write_mask = wm0;
         if (rt_count > 1) {
-            d.blend_rt_mask = (uint8_t)((rs->blend_enable ? 1u : 0u) | ((rs->blend_mrt & 7u) << 1));
+            /* Targets 1..3 use COLOR_MASK_MRT nibble [4t..4t+3] = A,R,G,B and BLEND_ENABLE_MRT bit t. */
+            d.blend_rt_mask = (uint8_t)((rs->blend_enable ? 1u : 0u) | (rs->blend_mrt & 0xEu));
             d.write_mask_mrt_valid = 1;
             d.write_mask_mrt[0] = wm0;
             for (uint32_t t = 1; t < 4; t++) {
-                const uint32_t nib = (rs->color_mask_mrt >> ((t - 1u) * 4u)) & 0xFu;
+                const uint32_t nib = (rs->color_mask_mrt >> (t * 4u)) & 0xFu;
                 uint8_t wmt = 0;
-                if (nib & 0x4u) wmt |= GPU_WRITE_R;
-                if (nib & 0x2u) wmt |= GPU_WRITE_G;
-                if (nib & 0x1u) wmt |= GPU_WRITE_B;
-                if (nib & 0x8u) wmt |= GPU_WRITE_A;
+                if (nib & 1u) wmt |= GPU_WRITE_A;
+                if (nib & 2u) wmt |= GPU_WRITE_R;
+                if (nib & 4u) wmt |= GPU_WRITE_G;
+                if (nib & 8u) wmt |= GPU_WRITE_B;
                 d.write_mask_mrt[t] = wmt;
             }
         }
@@ -1076,6 +1107,7 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
     s_de.pipe[idx].pipe = pso;
     s_de.pipe[idx].stride = vertex_stride;
     s_de.pipe[idx].nattr = nattr;
+    s_de.pipe[idx].depth_bounds_test = (rs && rs->depth_bounds_test) ? 1u : 0u;
     pthread_mutex_unlock(&s_de.sh_lk);
     return idx;
 }
@@ -1124,6 +1156,8 @@ static void de_bind_pipeline(void* user, u32 pipeline)
     s_de.cur_pipe = pipeline;
     gpu_cmd* c = de_cmd();
     gpu_cmd_set_pipeline(c, s_de.pipe[pipeline].pipe);
+    gpu_cmd_set_depth_bounds(c, s_de.pipe[pipeline].depth_bounds_test ? 1 : 0,
+                             s_de.depth_bounds_min, s_de.depth_bounds_max);
 }
 
 static void de_bind_vs_constants(void* user, const void* data, u32 bytes)
@@ -1271,10 +1305,19 @@ static void de_set_stencil_ref(void* user, u32 ref)
     gpu_cmd_set_stencil_ref(de_cmd(), ref);
 }
 
+static float de_depth_bound(float v, float open)
+{
+    if (!(v == v)) return open;
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
 static void de_set_depth_bounds(void* user, float mn, float mx)
 {
     (void)user;
-    gpu_cmd_set_depth_bounds(de_cmd(), (mn > 0.0f || mx < 1.0f) ? 1 : 0, mn, mx);
+    s_de.depth_bounds_min = de_depth_bound(mn, 0.0f);
+    s_de.depth_bounds_max = de_depth_bound(mx, 1.0f);
+    const int en = (s_de.cur_pipe && s_de.cur_pipe < DE_MAX_PIPE && s_de.pipe[s_de.cur_pipe].depth_bounds_test) ? 1 : 0;
+    gpu_cmd_set_depth_bounds(de_cmd(), en, s_de.depth_bounds_min, s_de.depth_bounds_max);
 }
 
 static void de_set_blend_color(void* user, const float rgba[4])
@@ -1285,8 +1328,9 @@ static void de_set_blend_color(void* user, const float rgba[4])
 
 static void de_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
 {
-    (void)user; (void)depth_bits;
-    gpu_cmd_set_depth_bias(de_cmd(), units, 0.0f, slope);
+    (void)user;
+    const float u = (depth_bits == 16u) ? (units * 256.0f) : units;
+    gpu_cmd_set_depth_bias(de_cmd(), u, 0.0f, slope);
 }
 
 static uint32_t de_topo(rsx_topology t)
@@ -1503,6 +1547,11 @@ static const rsx_draw_backend k_deko3d_backend = {
     .readback              = de_readback,
     .texture_upload_ordered = 1,
 };
+
+const rsx_draw_backend* rsx_deko3d_backend_get(void)
+{
+    return &k_deko3d_backend;
+}
 
 void rsx_deko3d_backend_register(void)
 {

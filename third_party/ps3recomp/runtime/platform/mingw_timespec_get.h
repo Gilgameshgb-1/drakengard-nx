@@ -12,20 +12,15 @@
 #include <time.h>
 #if defined(__MINGW32__) && !defined(_UCRT) && !defined(TIME_UTC)
 #define TIME_UTC 1
-#ifdef _WINDOWS_   /* <windows.h> is in: use its prototypes */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 static inline long long ps3_tsg_counter(long long* freq)
 {
     LARGE_INTEGER c, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
     *freq = f.QuadPart; return c.QuadPart;
 }
-#else
-__declspec(dllimport) int __stdcall QueryPerformanceCounter(long long* c);
-__declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long* f);
-static inline long long ps3_tsg_counter(long long* freq)
-{
-    long long c; QueryPerformanceFrequency(freq); QueryPerformanceCounter(&c); return c;
-}
-#endif
 static inline int ps3_timespec_get(struct timespec* ts, int base)
 {
     long long f = 1, c = ps3_tsg_counter(&f);

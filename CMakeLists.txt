@@ -679,5 +679,61 @@ else()
         elseif(WIN32)
             target_link_libraries(drk_shader_pipe_host PRIVATE d3dcompiler_47)
         endif()
+
+        # Self-verifying PC test harness for dod3-recomp's rsx_draw_engine.c +
+        # our Switch src/gpu/rsx_deko3d_backend.c + real glslang/SPIRV-Cross/uam DKSH.
+        add_executable(drk_deko3d_pc_test
+            tools/pc_deko3d_test.cpp
+            src/gpu/rsx_deko3d_backend.c
+            src/gpu/dk_store.c
+            third_party/ps3recomp/libs/video/rsx_draw_engine.c
+            third_party/ps3recomp/libs/video/rsx_dispatch.c
+            third_party/ps3recomp/libs/video/rsx_vertex_compact.c
+            third_party/ps3recomp/libs/video/rsx_texture_layout.c
+            third_party/ps3recomp/libs/video/rsx_tiling.c
+            third_party/ps3recomp/libs/video/rsx_capture.c
+            third_party/ps3recomp/runtime/platform/env_cache.c
+            third_party/ps3recomp/libs/video/rsx_fp_decompiler.c
+            third_party/ps3recomp/libs/video/rsx_vp_decompiler.c
+            third_party/ps3recomp/libs/video/gpu/gpu_shader.c
+            third_party/ps3recomp/libs/video/gpu/gpu_shader_spv.cpp
+            third_party/ps3recomp/libs/video/gpu/gpu_shader_spv_edit.cpp
+        )
+        target_include_directories(drk_deko3d_pc_test PRIVATE
+            ${CMAKE_SOURCE_DIR}/src
+            ${CMAKE_SOURCE_DIR}/src/gpu
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/include
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video/gpu
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video/rsxcore
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/runtime
+            ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/runtime/platform
+            ${CMAKE_SOURCE_DIR}/third_party/uam/source
+            ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported
+        )
+        target_compile_definitions(drk_deko3d_pc_test PRIVATE
+            DRK_PC_DEKO3D_TEST=1
+            PS3RECOMP_RSX_HAL=1
+            PS3RECOMP_RSX_HAL_SPV=1
+            DRK_HOST_HAS_UAM=1
+            DESKTOP
+            _USE_MATH_DEFINES
+            _CRT_SECURE_NO_WARNINGS
+        )
+        target_link_libraries(drk_deko3d_pc_test PRIVATE
+            drk_uam_host
+            glslang
+            glslang-default-resource-limits
+            SPIRV-Tools-opt
+            SPIRV-Tools-static
+            spirv-cross-glsl
+            spirv-cross-core
+        )
+        if(MSVC)
+            target_link_libraries(drk_deko3d_pc_test PRIVATE d3dcompiler)
+        elseif(WIN32)
+            target_link_libraries(drk_deko3d_pc_test PRIVATE d3dcompiler_47 pthread)
+        endif()
     endif()
 endif()
