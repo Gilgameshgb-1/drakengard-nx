@@ -12,6 +12,7 @@
  * the game keeps its exact translated behavior.
  */
 #include "cpu/ppu.h"
+#include <stdlib.h>
 
 void func_000C1E50(ppu_context* ctx);
 void func_000C1E50_lifted(ppu_context* ctx);
@@ -19,7 +20,17 @@ void func_00EE7728(ppu_context* ctx);
 void func_00EE7728_lifted(ppu_context* ctx);
 void func_00272E58(ppu_context* ctx);
 void func_00272E58_lifted(ppu_context* ctx);
+void dod3_collision_native(ppu_context* ctx);
 
 void func_000C1E50(ppu_context* ctx) { func_000C1E50_lifted(ctx); }
 void func_00EE7728(ppu_context* ctx) { func_00EE7728_lifted(ctx); }
-void func_00272E58(ppu_context* ctx) { func_00272E58_lifted(ctx); }
+void func_00272E58(ppu_context* ctx)
+{
+    static int s_native = -1;
+    if (__builtin_expect(s_native < 0, 0)) {
+        const char* e = getenv("DOD3_COLLISION_NATIVE");
+        s_native = !(e && e[0] == '0');
+    }
+    if (s_native) dod3_collision_native(ctx);
+    else func_00272E58_lifted(ctx);
+}

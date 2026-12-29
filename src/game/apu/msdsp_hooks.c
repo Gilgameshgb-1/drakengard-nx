@@ -177,6 +177,7 @@ static inline uint32_t sfa(uint32_t a, uint32_t b)
 #define MSD_RZ 1
 #define MSD_VREG "+w"
 #endif
+static int biquad_fast(void);
 #if MSD_RZ
 typedef __m128i v4;
 static inline v4 rz_k(v4 v) { __asm__("" : MSD_VREG(v)); return v; }   /* nothing is folded or moved across the mode */
@@ -184,6 +185,7 @@ static inline v4 v_in(u128 a) { v4 v; memcpy(&v, &a, 16); return rz_k(v); }
 static inline u128 v_out(v4 v) { u128 a; memcpy(&a, &v, 16); return a; }
 static inline uint32_t rz_begin(void)
 {
+    if (biquad_fast()) return 0;
     const uint32_t csr = _mm_getcsr();
     __asm__ volatile("" ::: "memory");
     _mm_setcsr(0xFFC0u);
@@ -192,6 +194,7 @@ static inline uint32_t rz_begin(void)
 }
 static inline void rz_end(uint32_t csr)
 {
+    if (biquad_fast()) return;
     __asm__ volatile("" ::: "memory");
     _mm_setcsr(csr);
     __asm__ volatile("" ::: "memory");
@@ -216,6 +219,7 @@ static inline v4 rz_canon(v4 r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_ad
 #define RZ_OP(name, expr, exact, lane, ...)                                        \
     static inline u128 name(__VA_ARGS__, uint32_t csr)                              \
     {                                                                               \
+        if (biquad_fast()) return v_out(_mm_castps_si128(expr));                    \
         const v4 r = rz_k(_mm_castps_si128(expr));                                  \
         const int m = rz_bad(r);                                                    \
         if (__builtin_expect(!m, 1)) return v_out(rz_canon(r));                     \
@@ -241,6 +245,7 @@ RZ_OP(hfnms, _mm_fnmadd_ps(F(a), F(b), F(c)), spu_fnms(a, b, c),                
 /* the same in registers, for a chain of them */
 static inline v4 vfma(v4 a, v4 b, v4 c, uint32_t csr)
 {
+    if (biquad_fast()) return _mm_castps_si128(_mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _mm_castsi128_ps(c)));
     const v4 r = rz_k(_mm_castps_si128(_mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _mm_castsi128_ps(c))));
     const int m = rz_bad(r);
     if (__builtin_expect(!m, 1)) return rz_canon(r);
@@ -815,6 +820,14 @@ int dod3_msdsp_fir3_hook(spu_context* ctx)
  * last, its reads and writes in the lifted order; the lifted body runs the last one and sets the temporaries. */
 static inline u128 ring_mod(u128 v, u128 d)   /* v mod d, the sign of v, as the plugin's loop computes it */
 {
+    /* Fast exact path for the normal +1 ring step (0 <= v < 2*d, d > 0). */
+    if ((int32_t)d._u32[0] > 0 && (int32_t)d._u32[1] > 0 && (int32_t)d._u32[2] > 0 && (int32_t)d._u32[3] > 0 &&
+        v._u32[0] < (d._u32[0] << 1) && v._u32[1] < (d._u32[1] << 1) &&
+        v._u32[2] < (d._u32[2] << 1) && v._u32[3] < (d._u32[3] << 1)) {
+        u128 r;
+        for (int l = 0; l < 4; l++) r._u32[l] = v._u32[l] >= d._u32[l] ? v._u32[l] - d._u32[l] : v._u32[l];
+        return r;
+    }
     const u128 v_pos = spu_cgti(v, -1), d_pos = spu_cgti(d, -1);
     const u128 av = spu_selb(spu_sfi(v, 0), v, v_pos), ad = spu_selb(spu_sfi(d, 0), d, d_pos);
     const u128 sh = spu_sf(spu_clz(av), spu_clz(ad));   /* clz(|d|) - clz(|v|) */

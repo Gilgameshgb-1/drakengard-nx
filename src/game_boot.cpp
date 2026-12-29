@@ -64,6 +64,8 @@ void cellGcmTickFlip(void);
 int cellGcm_take_flip_pending(void);
 void cellGcm_rsx_process_fifo(void);
 unsigned cellGcm_flip_request_count(void);
+uint32_t cellGcm_user_queue_depth(void);
+void rsx_deko3d_watchdog_log(void);
 
 /* deko3D RSX backend (rsx_out.c -> rsxc_dk.c, or rsx_draw_engine -> rsx_deko3d_backend.c) */
 int rsx_out_backend_init(uint32_t width, uint32_t height, const char* title);
@@ -323,8 +325,11 @@ extern "C" int drk_game_boot()
     }
 
     /* --- frame clock (main thread, matching dod3-recomp's console loop) --- */
+    pthread_setname_np(pthread_self(), "rsx_fifo");
     uint64_t next_tick = now_us();
     uint64_t last_boot_present = next_tick;
+    uint64_t last_present_us = next_tick;
+    int watchdog_fired = 0;
     unsigned last_flip = 0;
     uint64_t frames = 0;
     for (;;) {
@@ -345,6 +350,8 @@ extern "C" int drk_game_boot()
                 do_present();
                 last_flip = cellGcm_flip_request_count();
                 frames++;
+                last_present_us = now;
+                watchdog_fired = 0;
             }
             cellGcmTickVBlank();
             cellGcmTickFlip();
@@ -358,15 +365,30 @@ extern "C" int drk_game_boot()
             do_present();
             last_flip = cellGcm_flip_request_count();
             frames++;
+            last_present_us = now;
+            watchdog_fired = 0;
         }
         const unsigned fc = cellGcm_flip_request_count();
         if (fc != last_flip) {
             do_present();
             last_flip = fc;
             frames++;
+            last_present_us = now;
+            watchdog_fired = 0;
         } else if (fc == 0 && (now - last_boot_present) >= 16667) {
             last_boot_present = now;
             do_present();
+            last_present_us = now;
+        }
+        if (!watchdog_fired && frames > 100 && (now - last_present_us) >= 5000000ull) {
+            watchdog_fired = 1;
+            const uint32_t gcm_put = vm_read32(0x40100000u);
+            const uint32_t gcm_get = vm_read32(0x40100004u);
+            const uint32_t gcm_ref = vm_read32(0x40100008u);
+            nx_log("[freeze-watchdog] no present for 5s! frames=%llu fc=%u user_q=%u gcm(put=0x%08X get=0x%08X ref=0x%08X)\n",
+                   (unsigned long long)frames, fc, cellGcm_user_queue_depth(), gcm_put, gcm_get, gcm_ref);
+            if (use_draw_engine) rsx_deko3d_watchdog_log();
+            nx_log_drain();
         }
         {
             struct timespec ts = { 0, 1000000 };   /* 1 ms poll for low-latency FIFO drain */

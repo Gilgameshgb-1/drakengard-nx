@@ -49,6 +49,9 @@ __attribute__((weak)) void spu_ovl_msdsp_37000_spu_func_00037218(void* ctx) { (v
 __attribute__((weak)) void spu_ovl_msdsp_37000_spu_func_000377D0(void* ctx) { (void)ctx; }
 __attribute__((weak)) void spu_ovl_msdsp_37000_spu_func_000371A8(void* ctx) { (void)ctx; }
 __attribute__((weak)) void spu_ovl_msdsp_37000_spu_func_00038940(void* ctx) { (void)ctx; }
+__attribute__((weak)) void spurs_job_01787480_spu_func_00000528(void* ctx) { (void)ctx; }
+__attribute__((weak)) void spurs_job_01787480_spu_func_00000560(void* ctx) { (void)ctx; }
+__attribute__((weak)) void spurs_job_01787480_spu_func_00000638(void* ctx) { (void)ctx; }
 }
 
 static void fs_get_free_size(ppu_context* ctx)

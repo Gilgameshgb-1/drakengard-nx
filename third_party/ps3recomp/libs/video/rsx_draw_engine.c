@@ -2718,7 +2718,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         }
         const u32 hash_period =
 #ifdef __SWITCH__
-            ((fmt & 0x9Fu) >= 0x86u && (fmt & 0x9Fu) <= 0x88u) ? 16u : 1u;
+            ((fmt & 0x9Fu) >= 0x86u && (fmt & 0x9Fu) <= 0x88u) ? 32u : 1u;
 #else
             1u;
 #endif
@@ -5234,7 +5234,8 @@ typedef struct {
     u32* indices;
     size_t bytes;
     EngVCSpan span[RSX_DSP_NUM_VERTEX_ATTR];
-    u8 pad[40];                             /* a whole number of 64-byte lines */
+    u32 last_hash_frame;
+    u8 pad[36];                             /* a whole number of 64-byte lines */
 } EngVCEntry;
 typedef struct {
     int ok;
@@ -5458,6 +5459,27 @@ static EngVCEntry* eng_vc_lookup(u64 key)
     if (!e || e->key != key) return NULL;
     int trusted = 0;
     const u64 st = eng_vc_arm(e, &trusted);
+#ifdef __SWITCH__
+    /* Switch has no vm_watch (trusted == 0). Static UE3 meshes live in RSX
+     * local VRAM (RSX_LOCATION_LOCAL) and are drawn 3-4x per frame (Z-prepass,
+     * shadow, base pass). Re-hash pure VRAM entries at most every 16 frames. */
+    if (!trusted && e->n_spans > 0 && (u32)(g.frames - e->last_hash_frame) < 16u) {
+        int all_local = 1;
+        for (u32 i = 0; i < e->n_spans; i++) {
+            if (e->span[i].location != RSX_LOCATION_LOCAL) { all_local = 0; break; }
+        }
+        if (all_local && dc.n_idx) {
+            rsx_dsp_index_array ia;
+            rsx_dsp_get_index_array(&g.rsx, &ia);
+            if (ia.location) all_local = 0;
+        }
+        if (all_local) {
+            s_vcstat.hit_watch++;
+            e->last_frame = g.frames;
+            return e;
+        }
+    }
+#endif
     if (trusted && e->watched && st == e->watch_stamp) {
         /* RSX_VC_WATCH_CHECK=1: hash anyway and count the hits the watch got
          * wrong (a write it never saw) as check mismatches. */
@@ -5485,6 +5507,7 @@ static EngVCEntry* eng_vc_lookup(u64 key)
     e->watch_stamp = st;
     e->watched = trusted;
     e->last_frame = g.frames;
+    e->last_hash_frame = g.frames;
     return e;
 }
 
@@ -5650,6 +5673,7 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
     e->content = f->content;
     e->watch_stamp = 0; e->watched = 0;   /* validated by hashing until a lookup arms the watch */
     e->last_frame = g.frames;
+    e->last_hash_frame = g.frames;
     e->n_verts = n_verts; e->stride = stride;
     e->n_source_refs = n_source_refs;
     e->indexed = indexed; e->n_draw = n_draw;

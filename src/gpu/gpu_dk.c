@@ -309,7 +309,8 @@ typedef struct DkDev {
     Swap   swap[2];
     struct gpu_cmd cmd[MAX_SLOTS];
     uint32_t ncmd;
-    /* the timeline */
+    /* the timeline (fence_lock guards signalled/completed/fence[] across de_fence watcher & RSX thread) */
+    Mutex    fence_lock;
     DkFence  fence[FENCES];
     uint64_t signalled, completed;
     Free     frees[FREES];
@@ -619,33 +620,55 @@ static uint64_t dk_fence_completed(gpu_device* d)
 {
     DkDev* dd = DD(d);
     if (dd->lost) return UINT64_MAX;
-    while (dd->completed < dd->signalled &&
-           dkFenceWait(&dd->fence[(dd->completed + 1) % FENCES], 0) == DkResult_Success)
+    mutexLock(&dd->fence_lock);
+    while (dd->completed < dd->signalled) {
+        DkFence fobj = dd->fence[(dd->completed + 1) % FENCES];
+        if (dkFenceWait(&fobj, 0) != DkResult_Success) break;
         dd->completed++;
-    return dd->completed;
+    }
+    const uint64_t done = dd->completed;
+    mutexUnlock(&dd->fence_lock);
+    return done;
 }
 
 static int dk_fence_wait(gpu_device* d, gpu_fence f, uint32_t timeout_ms)
 {
     DkDev* dd = DD(d);
-    if (dd->lost || f <= dd->completed) return 0;
-    if (f > dd->signalled) return 1;
-    if (dkFenceWait(&dd->fence[f % FENCES], (int64_t)timeout_ms * 1000000) != DkResult_Success) return 1;
-    dk_fence_completed(d);
+    if (dd->lost) return 0;
+    mutexLock(&dd->fence_lock);
+    if (f <= dd->completed) { mutexUnlock(&dd->fence_lock); return 0; }
+    if (f > dd->signalled) { mutexUnlock(&dd->fence_lock); return 1; }
+    DkFence fobj = dd->fence[f % FENCES];
+    mutexUnlock(&dd->fence_lock);
+    if (dkFenceWait(&fobj, (int64_t)timeout_ms * 1000000) != DkResult_Success) return 1;
+    mutexLock(&dd->fence_lock);
     if (dd->completed < f) dd->completed = f;   /* (the ring's points pass in order) */
+    while (dd->completed < dd->signalled) {
+        DkFence nxt = dd->fence[(dd->completed + 1) % FENCES];
+        if (dkFenceWait(&nxt, 0) != DkResult_Success) break;
+        dd->completed++;
+    }
+    mutexUnlock(&dd->fence_lock);
     return 0;
 }
 
 static gpu_fence dk_signal(gpu_device* d)
 {
     DkDev* dd = DD(d);
+    mutexLock(&dd->fence_lock);
     const uint64_t v = dd->signalled + 1;
-    if (v - dd->completed >= FENCES) dk_fence_wait(d, v - FENCES + 1, 5000);   /* the ring's oldest point first */
-    dkQueueSignalFence(dd->queue, &dd->fence[v % FENCES], true);
+    const int need_wait = (v - dd->completed >= FENCES);
+    mutexUnlock(&dd->fence_lock);
+    if (need_wait) dk_fence_wait(d, v - FENCES + 1, 5000);   /* the ring's oldest point first */
+    DkFence fobj;
+    dkQueueSignalFence(dd->queue, &fobj, true);
     dkQueueFlush(dd->queue);
     __atomic_fetch_add(&s_flushes, 1, __ATOMIC_RELAXED);
     s_unflushed = 0;
+    mutexLock(&dd->fence_lock);
+    dd->fence[v % FENCES] = fobj;
     dd->signalled = v;
+    mutexUnlock(&dd->fence_lock);
     return v;
 }
 
@@ -1267,7 +1290,7 @@ static gpu_table_pool dk_table_pool_create(gpu_device* d, const gpu_table_pool_d
         dd->img_desc_used += desc->count;
         p->memo = calloc(desc->count, sizeof *p->memo);
         if (!p->memo) return none;
-        for (uint32_t i = 0; i < desc->count; i++) dd->img_desc[p->base + i] = dd->empty_r8;
+        for (uint32_t i = 0; i < desc->count; i++) dd->img_desc[p->base + i] = dd->empty_rgba8;
     } else {
         if (dd->smp_desc_used + desc->count > SAMPLER_DESCS) return none;
         p->base = dd->smp_desc_used;
@@ -1330,6 +1353,7 @@ static void write_tex(DkDev* dd, TPool* p, uint32_t index, const gpu_view_desc* 
             if (!memo->swizzle) memo->swizzle = GPU_SWIZZLE_IDENTITY;
         }
     } else {
+        if (!memo->texture.id) return;
         dd->img_desc[p->base + index] = dd->empty_rgba8;
         memset(memo, 0, sizeof *memo);
     }
@@ -4106,6 +4130,8 @@ gpu_device* gpu_dk_create(const gpu_device_desc* desc)
 {
     DkDev* dd = calloc(1, sizeof *dd);
     if (!dd) return NULL;
+    mutexInit(&dd->lock);
+    mutexInit(&dd->fence_lock);
     dd->base.vt = &k_vt;
     dd->base.caps.api = GPU_API_VULKAN;   /* (the nearest: explicit memory, y as D3D12 has it here) */
     dd->base.caps.bits = GPU_CAP_GS | GPU_CAP_D24S8 | GPU_CAP_DEPTH_CLAMP | GPU_CAP_MIRROR_ONCE | GPU_CAP_BORDER |
