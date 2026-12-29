@@ -262,6 +262,7 @@ src/game/archive_native.cpp
         src/game/apu/msdsp_hooks.c
         src/game/patches/spu_hooks.c
         src/game/patches/collision_native.cpp
+        src/game/patches/gc_native.cpp
         src/game/simd_parity_simd.cpp
         src/game/simd_parity_scalar.cpp
     )

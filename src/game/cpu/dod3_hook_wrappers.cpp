@@ -21,9 +21,19 @@ void func_00EE7728_lifted(ppu_context* ctx);
 void func_00272E58(ppu_context* ctx);
 void func_00272E58_lifted(ppu_context* ctx);
 void dod3_collision_native(ppu_context* ctx);
+extern "C" void dod3_gc_reach_native(ppu_context* ctx);
 
 void func_000C1E50(ppu_context* ctx) { func_000C1E50_lifted(ctx); }
-void func_00EE7728(ppu_context* ctx) { func_00EE7728_lifted(ctx); }
+void func_00EE7728(ppu_context* ctx)
+{
+    static int s_gc_native = -1;
+    if (__builtin_expect(s_gc_native < 0, 0)) {
+        const char* e = getenv("DOD3_GC_NATIVE");
+        s_gc_native = !(e && e[0] == '0');
+    }
+    if (s_gc_native) dod3_gc_reach_native(ctx);
+    else func_00EE7728_lifted(ctx);
+}
 void func_00272E58(ppu_context* ctx)
 {
     static int s_native = -1;

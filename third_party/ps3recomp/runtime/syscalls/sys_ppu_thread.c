@@ -180,9 +180,13 @@ static int prio_start_enabled(void)
     return on;
 }
 
+extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+static ppu_context* volatile s_main_live_ctx = NULL;
+
 void ppu_thread_note_block(uint64_t tid)
 {
     if (tid == 0 || tid > PPU_THREAD_MAX) return;
+    if (tid == 1 && g_active_ctx) s_main_live_ctx = g_active_ctx;
     int* blocked = &g_ppu_threads[tid - 1].blocked;
     /* Load first: the wait syscalls call this on every wait, and most threads blocked long ago. */
     if (!__atomic_load_n(blocked, __ATOMIC_RELAXED))
@@ -1744,6 +1748,13 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
 
 void ppu_thread_watchdog_log(void)
 {
+    ppu_context* mc = s_main_live_ctx;
+    if (mc) {
+        fprintf(stderr, "[freeze-watchdog] MAIN LIVE ctx: lr=0x%08X r11=%llu r3=0x%llX r4=0x%llX r1=0x%llX\n",
+                (unsigned)mc->lr,
+                (unsigned long long)mc->gpr[11], (unsigned long long)mc->gpr[3],
+                (unsigned long long)mc->gpr[4], (unsigned long long)mc->gpr[1]);
+    }
     for (int i = 0; i < PPU_THREAD_MAX; i++) {
         ppu_thread_info* t = &g_ppu_threads[i];
         if (t->state == PPU_THREAD_STATE_FREE || t->state == PPU_THREAD_STATE_FINISHED) continue;

@@ -1023,9 +1023,10 @@ static void de_texture_upload(void* user, u32 texture, u32 face, u32 mip,
                                          (ac == 6) ? 0u : (ac == 7) ? 255u : (uint8_t)(((6u - ac) * a0 + (ac - 1u) * a1) / 5u);
                             const uint32_t ci = (cbits >> (2u * pi)) & 3u;
                             const uint32_t offp = ((by * 4u + py) * 512u + (bx * 4u + px)) * 3u;
-                            img[offp + 0] = (uint8_t)((cr[ci] * av) / 255u);
-                            img[offp + 1] = (uint8_t)((cg[ci] * av) / 255u);
-                            img[offp + 2] = (uint8_t)((cb[ci] * av) / 255u);
+                            /* Composite over mid-gray (128,128,128) so BOTH black text and white text with alpha are clearly visible! */
+                            img[offp + 0] = (uint8_t)((cr[ci] * av + 128u * (255u - av)) / 255u);
+                            img[offp + 1] = (uint8_t)((cg[ci] * av + 128u * (255u - av)) / 255u);
+                            img[offp + 2] = (uint8_t)((cb[ci] * av + 128u * (255u - av)) / 255u);
                         }
                     }
                 }
@@ -1824,6 +1825,14 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
                s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[3] : -1.f,
                s_de.last_ps_cb_n >= 25 ? s_de.last_ps_cb[24] : -1.f);
         if (s_de.draws_this_frame >= 94u && vertices && stride == 64u && vertex_count >= 4u) {
+            if (s_de.draws_this_frame == 94u && indices && index_count >= 12u) {
+                const DeTex* t0m = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
+                                   ? &s_de.tex[s_de.last_tex0] : NULL;
+                nx_log("[de-title-i] d094 mips=%u idx[0..11]=(%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u)\n",
+                       t0m ? t0m->mips : 0u,
+                       indices[0], indices[1], indices[2], indices[3], indices[4], indices[5],
+                       indices[6], indices[7], indices[8], indices[9], indices[10], indices[11]);
+            }
             const uint32_t nv = vertex_count < 16u ? vertex_count : 16u;
             for (uint32_t vi = 0; vi < nv; vi++) {
                 const float* fv = (const float*)((const uint8_t*)vertices + vi * 64u);

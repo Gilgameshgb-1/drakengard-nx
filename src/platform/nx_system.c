@@ -96,9 +96,31 @@ void nx_system_clocks(void)
                known[i].config, want,
                known[i].config == 0x92220007u ? "1600 MHz" : "1331 MHz",
                rc, now);
-        return;
+        break;
     }
-    nx_log("clocks: DRK_GPU_MHZ=%d unsupported (expected 307, 384, 460, or 0)\n", want);
+    /* Optional CPU boost via clkrst (safe handheld default 1581 MHz; set
+     * DRK_CPU_MHZ=0 for stock 1020 MHz, or 1224 / 1581 / 1785). */
+    const char* ce = getenv("DRK_CPU_MHZ");
+    int cpu_mhz = (ce && *ce) ? atoi(ce) : 1581;
+    if (cpu_mhz > 1785) cpu_mhz = 1785;
+    if (cpu_mhz >= 1020) {
+        Result crc = clkrstInitialize();
+        if (R_SUCCEEDED(crc)) {
+            ClkrstSession sess;
+            crc = clkrstOpenSession(&sess, PcvModuleId_CpuBus, 3);
+            if (R_SUCCEEDED(crc)) {
+                crc = clkrstSetClockRate(&sess, (u32)cpu_mhz * 1000000u);
+                u32 actual = 0;
+                clkrstGetClockRate(&sess, &actual);
+                clkrstCloseSession(&sess);
+                nx_log("clocks: clkrst CPU target=%d MHz -> actual=%u MHz (rc=%#x)\n",
+                       cpu_mhz, actual / 1000000u, crc);
+            } else {
+                nx_log("clocks: clkrstOpenSession(CpuBus) failed (%#x)\n", crc);
+            }
+            clkrstExit();
+        }
+    }
 }
 
 bool nx_system_room(uint64_t size)
