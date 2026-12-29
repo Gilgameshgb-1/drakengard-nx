@@ -785,6 +785,23 @@ void DekoCompiler::OutputDksh(const char* dkshFile)
 // DemonSoulsNX: OutputDksh's bytes into memory, through a memory stream.
 bool DekoCompiler::OutputDkshToMemory(void** data, size_t* size)
 {
+#ifdef _WIN32
+	FILE* f = tmpfile();
+	if (!f) return false;
+	WriteDksh(f);
+	fflush(f);
+	if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+	const long len = ftell(f);
+	if (len <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+	void* buf = malloc((size_t)len);
+	if (!buf) { fclose(f); return false; }
+	const bool ok = fread(buf, 1, (size_t)len, f) == (size_t)len;
+	fclose(f);
+	if (!ok) { free(buf); return false; }
+	*data = buf;
+	*size = (size_t)len;
+	return true;
+#else
 	char* buf = NULL;
 	size_t len = 0;
 	FILE* f = open_memstream(&buf, &len);
@@ -794,6 +811,7 @@ bool DekoCompiler::OutputDkshToMemory(void** data, size_t* size)
 	*data = buf;
 	*size = len;
 	return buf != NULL;
+#endif
 }
 
 void DekoCompiler::WriteDksh(FILE* f)

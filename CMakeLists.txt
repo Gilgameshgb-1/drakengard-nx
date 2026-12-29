@@ -598,6 +598,30 @@ else()
     option(DRK_BUILD_HOST_SHADER_PIPE "Build host HLSL->SPIR-V->GLSL validator tool" OFF)
     if(DRK_BUILD_HOST_SHADER_PIPE)
         include(cmake/drk_shader_compilers.cmake)
+        file(GLOB_RECURSE DRK_HOST_UAM_MESA CONFIGURE_DEPENDS
+            ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported/*.c
+            ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported/*.cpp
+        )
+        add_library(drk_uam_host STATIC
+            ${DRK_HOST_UAM_MESA}
+            third_party/uam/source/compiler_iface.cpp
+            third_party/uam/source/glsl_frontend.cpp
+            third_party/uam/source/mini-os.c
+            third_party/uam/source/tgsi_support.cpp
+        )
+        set_target_properties(drk_uam_host PROPERTIES
+            C_STANDARD 99 C_EXTENSIONS ON
+            CXX_STANDARD 11 CXX_EXTENSIONS ON
+        )
+        target_include_directories(drk_uam_host PRIVATE
+            ${CMAKE_SOURCE_DIR}/third_party/uam/source
+            ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported
+        )
+        target_compile_definitions(drk_uam_host PRIVATE
+            DESKTOP _USE_MATH_DEFINES "PACKAGE_STRING=\"uam 1.1.0\"" _GNU_SOURCE DESNX_UAM_LIBRARY
+        )
+        target_compile_options(drk_uam_host PRIVATE -w -fno-strict-aliasing)
+
         add_executable(drk_shader_pipe_host
             tools/host_shader_pipe.cpp
             third_party/ps3recomp/libs/video/gpu/gpu_shader.c
@@ -609,13 +633,19 @@ else()
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/libs/video/gpu
             ${CMAKE_SOURCE_DIR}/third_party/ps3recomp/runtime/platform
+            ${CMAKE_SOURCE_DIR}/third_party/uam/source
+            ${CMAKE_SOURCE_DIR}/third_party/uam/mesa-imported
         )
         target_compile_definitions(drk_shader_pipe_host PRIVATE
             PS3RECOMP_RSX_HAL=1
             PS3RECOMP_RSX_HAL_SPV=1
+            DRK_HOST_HAS_UAM=1
+            DESKTOP
+            _USE_MATH_DEFINES
             _CRT_SECURE_NO_WARNINGS
         )
         target_link_libraries(drk_shader_pipe_host PRIVATE
+            drk_uam_host
             glslang
             glslang-default-resource-limits
             SPIRV-Tools-opt

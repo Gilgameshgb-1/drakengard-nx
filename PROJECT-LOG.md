@@ -416,3 +416,12 @@
   - `.\tools\build_pc.ps1`: **EXIT 0**.
   - `.\tools\build_nx.ps1 -Jobs 4`: **EXIT 0** (17.79 s), `drakengard_nx.nro` **225,065,157 B**, valid `NRO0`.
   - Deployed `drakengard_nx.nro` + pre-built `shaders.pak` (`11.44 MiB`) via `tools/deploy_mtp.ps1`.
+
+## Session 30 — 2026-12-29 (Step 1 PASSED: 586/586 byte-exact PC `third_party/uam` compiler; purged stale stock-uam blobs)
+
+- **Root-caused broken movies from Session 29**: `tools/prebuild_shaders_pak.py` had used stock `uam.exe` (missing `third_party/uam` `banjo=1439` DomCSE fix) + `opt=44`, corrupting the 260 compiled `.ps` `.dksh` blobs (including Bink YUV).
+- **Linked `third_party/uam` (`drk_uam_host`) directly into `drk_shader_pipe_host.exe`** (`CMakeLists.txt`, `tools/host_shader_pipe.cpp --dksh`, MinGW `u_string.h` + `compiler_iface.cpp` `_WIN32` `OutputDkshToMemory`).
+- **Hard Parity Metric PASSED**:
+  - Initial 20-shader gate: **20/20 (100.0%) SHA-256 byte-for-byte identical** to Switch-compiled `.dksh` blobs.
+  - Full `--rebuild-all-ps` across pulled `shaders.pak` (`4,725` records, `890 .ps`): **586/586 existing Switch `.dksh` matched byte-for-byte**, **304** stale/missing `.ps` compiled with **0 failures in 16.2 s** (`11.97 MiB`).
+- **Armed Step 3 diagnostic pass** (`DESNX_DK_CENSUS=1`, `DESNX_DK_RT_DUMP=1` in `settings.txt`) to pinpoint exact RT/view formats and the blue-void / black-soldier / missing-font pass on the next Switch run.

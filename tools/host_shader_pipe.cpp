@@ -18,6 +18,10 @@
 #include <vector>
 
 #include "spirv_glsl.hpp"
+#ifdef DRK_HOST_HAS_UAM
+#include "compiler_iface.h"
+#include <memory>
+#endif
 
 extern "C" {
 #include "gpu.h"
@@ -99,10 +103,8 @@ static gpu_layout_desc make_rsx_layout() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    /* Match rsx_dk_spv_options() in src/gpu/rsxc_dk.c */
-    gpu_sc_spv_set_options(
-        (GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE)) |
-        GPU_SC_SPV_FETCH_CLAMP);
+    /* Match Switch rsx_dk_spv_options() (opt=40: FETCH_CLAMP | INVARIANT, no NO_CONTRACT). */
+    gpu_sc_spv_set_options(GPU_SC_SPV_FETCH_CLAMP | GPU_SC_SPV_INVARIANT);
 
     if (argc == 2 && std::strcmp(argv[1], "--tag") == 0) {
         char tag[512] = {0};
@@ -111,32 +113,40 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (argc != 4) {
-        std::fprintf(stderr, "Usage: %s <vs|ps> <in.hlsl> <out.glsl>\n", argv[0]);
+    bool emit_dksh = false;
+    bool mul_zero = false;
+    int argi = 1;
+    while (argi < argc && argv[argi][0] == '-') {
+        if (std::strcmp(argv[argi], "--dksh") == 0) { emit_dksh = true; argi++; }
+        else if (std::strcmp(argv[argi], "--fmz") == 0) { mul_zero = true; argi++; }
+        else break;
+    }
+
+    if (argc - argi != 3) {
+        std::fprintf(stderr, "Usage: %s [--dksh] [--fmz] <vs|ps> <in.hlsl> <out.glsl|out.dksh>\n", argv[0]);
         return 2;
     }
+
+    const char* stage_arg = argv[argi];
+    const char* in_arg = argv[argi + 1];
+    const char* out_arg = argv[argi + 2];
 
     gpu_sc_stage stage;
-    if (std::strcmp(argv[1], "vs") == 0) stage = GPU_SC_VS;
-    else if (std::strcmp(argv[1], "ps") == 0) stage = GPU_SC_PS;
+    if (std::strcmp(stage_arg, "vs") == 0) stage = GPU_SC_VS;
+    else if (std::strcmp(stage_arg, "ps") == 0) stage = GPU_SC_PS;
     else {
-        std::fprintf(stderr, "Invalid stage '%s' (expected vs or ps)\n", argv[1]);
+        std::fprintf(stderr, "Invalid stage '%s' (expected vs or ps)\n", stage_arg);
         return 2;
     }
 
-    std::ifstream ifs(argv[2], std::ios::binary);
+    std::ifstream ifs(in_arg, std::ios::binary);
     if (!ifs) {
-        std::fprintf(stderr, "Cannot open input HLSL: %s\n", argv[2]);
+        std::fprintf(stderr, "Cannot open input HLSL: %s\n", in_arg);
         return 1;
     }
     std::ostringstream ss;
     ss << ifs.rdbuf();
     const std::string hlsl = ss.str();
-
-    /* Match rsx_dk_spv_options() in src/gpu/rsxc_dk.c */
-    gpu_sc_spv_set_options(
-        (GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE)) |
-        GPU_SC_SPV_FETCH_CLAMP);
 
     const gpu_layout_desc layout = make_rsx_layout();
     gpu_sc_blob spv{};
@@ -146,7 +156,7 @@ int main(int argc, char** argv) {
         stage,
         hlsl.c_str(),
         hlsl.size(),
-        argv[2],
+        in_arg,
         "main",
         &layout,
         GPU_SC_NO_CACHE,
@@ -241,9 +251,38 @@ int main(int argc, char** argv) {
     const size_t at = glsl.find(k_origin);
     if (at != std::string::npos) glsl.erase(at, sizeof(k_origin) - 1);
 
-    std::ofstream ofs(argv[3], std::ios::binary);
+#ifdef DRK_HOST_HAS_UAM
+    if (emit_dksh) {
+        const pipeline_stage ps = stage == GPU_SC_PS ? pipeline_stage_fragment : pipeline_stage_vertex;
+        const bool big = glsl.size() > 20000;
+        DekoCompiler::SetOptimizeConservatively(big);
+        DekoCompiler::SetMulZeroWins(mul_zero);
+        const std::unique_ptr<DekoCompiler> best = DekoCompiler::CompileBest(ps, glsl.c_str(), 3);
+        if (!best) {
+            std::fprintf(stderr, "UAM_FAIL: DekoCompiler::CompileBest failed\n");
+            return 12;
+        }
+        void* dksh_buf = nullptr;
+        size_t dksh_sz = 0;
+        if (!best->OutputDkshToMemory(&dksh_buf, &dksh_sz) || !dksh_buf || !dksh_sz) {
+            std::fprintf(stderr, "UAM_FAIL: OutputDkshToMemory failed\n");
+            return 13;
+        }
+        std::ofstream ofs(out_arg, std::ios::binary);
+        if (!ofs) {
+            std::free(dksh_buf);
+            std::fprintf(stderr, "Cannot write output DKSH: %s\n", out_arg);
+            return 1;
+        }
+        ofs.write(static_cast<const char*>(dksh_buf), static_cast<std::streamsize>(dksh_sz));
+        std::free(dksh_buf);
+        return ofs ? 0 : 1;
+    }
+#endif
+
+    std::ofstream ofs(out_arg, std::ios::binary);
     if (!ofs) {
-        std::fprintf(stderr, "Cannot write output GLSL: %s\n", argv[3]);
+        std::fprintf(stderr, "Cannot write output GLSL: %s\n", out_arg);
         return 1;
     }
     ofs.write(glsl.data(), static_cast<std::streamsize>(glsl.size()));

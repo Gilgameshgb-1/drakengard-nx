@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#ifdef _GNU_SOURCE
+#if defined(_GNU_SOURCE) && !defined(_WIN32)
 
 #define util_strchrnul strchrnul
 
