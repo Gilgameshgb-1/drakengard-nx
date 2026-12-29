@@ -2716,7 +2716,13 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 }
             }
         }
-        if (e->handle && e->last_hash_frame != g.frames) {
+        const u32 hash_period =
+#ifdef __SWITCH__
+            ((fmt & 0x9Fu) >= 0x86u && (fmt & 0x9Fu) <= 0x88u) ? 16u : 1u;
+#else
+            1u;
+#endif
+        if (e->handle && (u32)(g.frames - e->last_hash_frame) >= hash_period) {
             e->last_hash_frame = g.frames;
             int need_hash = 1;
             /* Not while capturing: the hash's read is what records the

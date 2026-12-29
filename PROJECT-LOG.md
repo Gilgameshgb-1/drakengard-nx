@@ -538,3 +538,9 @@
 - `out/sd_pull/drakengard_crash.txt` + `drakengard_log.txt` showed `spu_ovl_msdsp_37000` (`pc=0x385D8`) bad DMA (`ea=0x7B73C1A0`) and `spu_0001` (EdgeZlib) corrupting boot decompression -> NULL call (`lr=0x001400C4`).
 - Reverted `tools/lift_dod3.py` back to the 7 upstream-verified SPU regions (`spu_0000`, `spu_0014:abi`, `spu_0015:abi`, `spu_0017:abi`, `spu_0018:abi`, `spu_0020:abi`, `spu_0022:abi`), keeping the **0 ms `RSX_PIPE_WAIT_MS` attack freeze fix** and **title-screen font diagnostic**.
 - Incremental `build_nx.ps1 -Jobs 4`: PASS (`199s`, `drakengard_nx.nro` = `228,919,493 B`, `NRO0` VALID).
+
+### Freeze Fix + Static BC1-3 Hash Throttle + Font Atlas Verified
+- **Freeze fix (`src/gpu/rsx_deko3d_backend.c`)**: Fixed out-of-order RSX release-label callback execution in `de_submit_fenced` (which bypassed `de_fence_watcher` FIFO queue on fast-path completion and could overwrite a newer release label backwards -> `RenderingThread` + `main` deadlock after ~200s). Enforced strict FIFO ordering whenever the watcher queue is non-empty.
+- **RSX thread CPU optimization (`third_party/ps3recomp/libs/video/rsx_draw_engine.c`)**: Throttled static compressed `BC1/BC2/BC3` (`0x86..0x88`) texture re-hashing on `__SWITCH__` to every 16 frames (keeping `B8` video/font and uncompressed dynamic textures re-hashed every frame).
+- **Font investigation**: Verified dumped `512x512` `B8` SDF font atlas (`r8_512_1_f2182.png`) is 100% crisp and uncorrupted on CPU; verified `dod3_msdsp_biquad_a_hook` is active (`on=1 fast=1`); retained one-shot `font_vs.hlsl`/`font_ps.hlsl` + vertex dump on first `512x512 R8` draw.
+- **Verified**: `drk_deko3d_pc_test.exe` PASS (6/6), `build_pc.ps1` PASS (Exit 0), `build_nx.ps1` PASS (`18.4s`, `228,919,493 B`, `NRO0` VALID).

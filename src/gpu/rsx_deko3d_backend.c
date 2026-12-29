@@ -91,6 +91,10 @@ typedef struct {
     uint32_t     stride;
     uint32_t     nattr;
     uint8_t      depth_bounds_test;
+    uint8_t      attrs[16];
+    uint32_t     cull, front_ccw, blend_en, sf_rgb, df_rgb, alpha_en, stencil_en, depth_en, depth_wr;
+    char*        dbg_vs;
+    char*        dbg_ps;
 } DePipe;
 
 typedef struct {
@@ -188,6 +192,8 @@ typedef struct {
     uint32_t       last_tex0;
     uint32_t       draws_this_frame;
     uint32_t       presents;
+    uint32_t       scene_frames;
+    int            ui_dump_frame;
 
     /* Per-frame occlusion queries + async fenced callbacks */
     gpu_query_pool qpool;
@@ -411,6 +417,9 @@ static void de_flush_queries_slot(uint32_t fi)
 static void* de_fence_watcher_fn(void* arg)
 {
     (void)arg;
+#ifdef __SWITCH__
+    pthread_setname_np(pthread_self(), "de_fence");
+#endif
     for (;;) {
         pthread_mutex_lock(&s_de.fenced_lk);
         while (s_de.fenced_head == s_de.fenced_tail && !s_de.fenced_stop)
@@ -547,12 +556,14 @@ static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
         f = s_de.frame_fence[prev];
         q_slot = prev;
     }
-    if (!f || gpu_fence_completed(s_de.dev) >= f) {
+    pthread_mutex_lock(&s_de.fenced_lk);
+    const int q_empty = (s_de.fenced_head == s_de.fenced_tail);
+    if (q_empty && (!f || gpu_fence_completed(s_de.dev) >= f)) {
+        pthread_mutex_unlock(&s_de.fenced_lk);
         if (q_slot < DE_NFRAMES) de_flush_queries_slot(q_slot);
         if (done) done(arg);
         return;
     }
-    pthread_mutex_lock(&s_de.fenced_lk);
     const uint32_t next = (s_de.fenced_tail + 1u) % DE_MAX_FENCED;
     if (s_de.fenced_started && next != s_de.fenced_head) {
         s_de.fenced[s_de.fenced_tail] = (DeFencedCb){ f, q_slot, done, arg };
@@ -560,8 +571,18 @@ static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
         pthread_cond_signal(&s_de.fenced_cv);
         pthread_mutex_unlock(&s_de.fenced_lk);
     } else {
+        /* Queue full or watcher not started: drain synchronously in order. */
+        while (s_de.fenced_head != s_de.fenced_tail) {
+            DeFencedCb prev_cb = s_de.fenced[s_de.fenced_head];
+            s_de.fenced_head = (s_de.fenced_head + 1u) % DE_MAX_FENCED;
+            pthread_mutex_unlock(&s_de.fenced_lk);
+            if (prev_cb.fence && s_de.dev) gpu_fence_wait(s_de.dev, prev_cb.fence, 5000);
+            if (prev_cb.q_fi < DE_NFRAMES) de_flush_queries_slot(prev_cb.q_fi);
+            if (prev_cb.done) prev_cb.done(prev_cb.arg);
+            pthread_mutex_lock(&s_de.fenced_lk);
+        }
         pthread_mutex_unlock(&s_de.fenced_lk);
-        gpu_fence_wait(s_de.dev, f, 5000);
+        if (f) gpu_fence_wait(s_de.dev, f, 5000);
         if (q_slot < DE_NFRAMES) de_flush_queries_slot(q_slot);
         if (done) done(arg);
     }
@@ -906,14 +927,6 @@ static u32 de_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     td.state = GPU_STATE_COPY_DEST;
     t->tex = gpu_texture_create(s_de.dev, &td);
     if (!GPU_VALID(t->tex)) { t->used = 0; return 0; }
-    if (fmt == RSX_BE_FMT_R8) {
-        static uint32_t s_r8_log = 0;
-        if (s_r8_log < 24u) {
-            s_r8_log++;
-            nx_log("[de-r8] tex=%u %ux%u mips=%u remap=0x%04X rsx=0x%02X swz=0x%08X\n",
-                   idx, w, h, t->mips, remap & 0xFFFFu, rsx_fmt & 0xFFu, t->swizzle);
-        }
-    }
     return idx;
 }
 
@@ -1409,6 +1422,22 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
     s_de.pipe[idx].stride = vertex_stride;
     s_de.pipe[idx].nattr = nattr;
     s_de.pipe[idx].depth_bounds_test = (rs && rs->depth_bounds_test) ? 1u : 0u;
+    for (uint32_t a = 0; a < nattr && a < 16u; a++) s_de.pipe[idx].attrs[a] = (uint8_t)layout->attrs[a];
+    if (rs) {
+        s_de.pipe[idx].cull = rs->cull_enable ? rs->cull_face : 0u;
+        s_de.pipe[idx].front_ccw = rs->front_face;
+        s_de.pipe[idx].blend_en = rs->blend_enable;
+        s_de.pipe[idx].sf_rgb = rs->sf_rgb;
+        s_de.pipe[idx].df_rgb = rs->df_rgb;
+        s_de.pipe[idx].alpha_en = rs->alpha_test_enable;
+        s_de.pipe[idx].stencil_en = rs->stencil_enable;
+        s_de.pipe[idx].depth_en = rs->depth_test;
+        s_de.pipe[idx].depth_wr = rs->depth_write;
+    }
+    if (vertex_stride == 64u && rt_count == 1u && vs_hlsl && ps_hlsl) {
+        s_de.pipe[idx].dbg_vs = strdup(vs_hlsl);
+        s_de.pipe[idx].dbg_ps = strdup(ps_hlsl);
+    }
     pthread_mutex_unlock(&s_de.sh_lk);
     return idx;
 }
@@ -1699,14 +1728,35 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.presents == 600u && s_de.draws_this_frame <= 40u, 0)) {
-        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
-                          ? &s_de.tex[s_de.last_tex0] : NULL;
-        nx_log("[de-f600] d%02u pipe=%u topo=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) vp=%.0f,%.0f,%.0f,%.0f sc=%d,%d,%d,%d\n",
-               s_de.draws_this_frame, s_de.cur_pipe, (unsigned)topology, vertex_count, index_count, stride,
-               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
-               s_de.cur_vp.x, s_de.cur_vp.y, s_de.cur_vp.width, s_de.cur_vp.height,
-               s_de.cur_sc.left, s_de.cur_sc.top, s_de.cur_sc.right, s_de.cur_sc.bottom);
+    if (__builtin_expect(s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX &&
+                         s_de.tex[s_de.last_tex0].used &&
+                         s_de.tex[s_de.last_tex0].fmt == GPU_FORMAT_R8_UNORM &&
+                         s_de.tex[s_de.last_tex0].w == 512u && s_de.tex[s_de.last_tex0].h == 512u, 0)) {
+        static int s_font_dumped = 0;
+        if (!s_font_dumped) {
+            s_font_dumped = 1;
+            const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
+            nx_log("[de-font] f=%u pipe=%u v=%u i=%u st=%u nattr=%u(%u,%u,%u,%u) bl=%u(%#x,%#x) at=%u sten=%u dt=%u/%u\n",
+                   s_de.presents, s_de.cur_pipe, vertex_count, index_count, stride,
+                   pp->nattr, pp->attrs[0], pp->attrs[1], pp->attrs[2], pp->attrs[3],
+                   pp->blend_en, pp->sf_rgb, pp->df_rgb, pp->alpha_en, pp->stencil_en, pp->depth_en, pp->depth_wr);
+            if (pp->dbg_vs) {
+                FILE* fv = fopen("sdmc:/switch/drakengard-nx/SD_LOG/font_vs.hlsl", "wb");
+                if (fv) { fwrite(pp->dbg_vs, 1, strlen(pp->dbg_vs), fv); fclose(fv); }
+            }
+            if (pp->dbg_ps) {
+                FILE* fp = fopen("sdmc:/switch/drakengard-nx/SD_LOG/font_ps.hlsl", "wb");
+                if (fp) { fwrite(pp->dbg_ps, 1, strlen(pp->dbg_ps), fp); fclose(fp); }
+            }
+            if (vertices && stride == 64u) {
+                const uint32_t nv = vertex_count < 8u ? vertex_count : 8u;
+                for (uint32_t k = 0; k < nv; k++) {
+                    const float* f = (const float*)((const uint8_t*)vertices + k * 64u);
+                    nx_log("[de-font-v%u] a0=(%.2f,%.2f,%.2f,%.2f) a1=(%.3f,%.3f,%.3f,%.3f) a2=(%.2f,%.2f,%.2f,%.2f) a3=(%.2f,%.2f,%.2f,%.2f)\n",
+                           k, f[0],f[1],f[2],f[3], f[4],f[5],f[6],f[7], f[8],f[9],f[10],f[11], f[12],f[13],f[14],f[15]);
+                }
+            }
+        }
     }
 }
 
@@ -1781,15 +1831,6 @@ static void de_draw_buffer(void* user, rsx_topology topology, u32 buffer,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.presents == 600u && s_de.draws_this_frame <= 40u, 0)) {
-        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
-                          ? &s_de.tex[s_de.last_tex0] : NULL;
-        nx_log("[de-f600] d%02u pipe=%u topo=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) vp=%.0f,%.0f,%.0f,%.0f sc=%d,%d,%d,%d\n",
-               s_de.draws_this_frame, s_de.cur_pipe, (unsigned)topology, vertex_count, index_count, stride,
-               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
-               s_de.cur_vp.x, s_de.cur_vp.y, s_de.cur_vp.width, s_de.cur_vp.height,
-               s_de.cur_sc.left, s_de.cur_sc.top, s_de.cur_sc.right, s_de.cur_sc.bottom);
-    }
 }
 
 static void de_clear_color(void* user, u32 surface, const float rgba[4])
@@ -1912,6 +1953,12 @@ static void de_present(void* user, u32 surface)
     s_de.presents++;
     if (s_de.presents == 1 || (s_de.presents % 300) == 0)
         gpu_dk_report(s_de.dev, s_de.presents);
+    if (s_de.draws_this_frame >= 60u) {
+        s_de.scene_frames++;
+        s_de.ui_dump_frame = (s_de.scene_frames == 60u) ? 1 : 0;
+    } else {
+        s_de.ui_dump_frame = 0;
+    }
     s_de.draws_this_frame = 0;
     s_de.fi = (fi + 1u) % DE_NFRAMES;
 }
