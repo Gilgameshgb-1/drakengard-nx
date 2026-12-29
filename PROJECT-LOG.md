@@ -533,3 +533,8 @@
 - `drk_deko3d_pc_test.exe`: PASS (6/6 suites, `dksh_valid=16, dksh_fail=0, assert_fail=0`).
 - `.\tools\build_pc.ps1`: PASS (Exit Code 0).
 - `.\tools\build_nx.ps1 -Jobs 4 -Reconfigure`: PASS (Exit Code 0, `drakengard_nx.nro` = `230,488,261 B`, `NRO0` VALID, 16 `spu_regions.c.obj` linked, `.tbss = 0x2548` = 9,544 B).
+
+### Hotfix — Revert Untested SPU Regions (Boot Crash Fix)
+- `out/sd_pull/drakengard_crash.txt` + `drakengard_log.txt` showed `spu_ovl_msdsp_37000` (`pc=0x385D8`) bad DMA (`ea=0x7B73C1A0`) and `spu_0001` (EdgeZlib) corrupting boot decompression -> NULL call (`lr=0x001400C4`).
+- Reverted `tools/lift_dod3.py` back to the 7 upstream-verified SPU regions (`spu_0000`, `spu_0014:abi`, `spu_0015:abi`, `spu_0017:abi`, `spu_0018:abi`, `spu_0020:abi`, `spu_0022:abi`), keeping the **0 ms `RSX_PIPE_WAIT_MS` attack freeze fix** and **title-screen font diagnostic**.
+- Incremental `build_nx.ps1 -Jobs 4`: PASS (`199s`, `drakengard_nx.nro` = `228,919,493 B`, `NRO0` VALID).
