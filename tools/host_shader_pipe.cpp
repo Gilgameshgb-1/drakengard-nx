@@ -458,10 +458,22 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
                 }
             }
         } else {
+            /* UE3 .bin VS microcode is big-endian 32-bit words; rsx_vp_decompile*
+             * expects host little-endian u32 words (matching rsx_draw_engine.c / rsxc_shader.c). */
+            uint32_t vlen = static_cast<uint32_t>(raw.size()) & ~3u;
+            std::vector<uint8_t> w(vlen);
+            for (uint32_t i = 0; i < vlen; i += 4u) {
+                w[i + 0] = raw[i + 3];
+                w[i + 1] = raw[i + 2];
+                w[i + 2] = raw[i + 1];
+                w[i + 3] = raw[i + 0];
+            }
+            const uint32_t instrs = rsx_vp_program_size_instrs(w.data(), vlen);
+            if (instrs) vlen = instrs * 16u;
             rsx_vp_input_analysis vpa{};
-            rsx_vp_analyze_inputs(raw.data(), static_cast<uint32_t>(raw.size()), &vpa);
+            rsx_vp_analyze_inputs(w.data(), vlen, &vpa);
             const uint32_t imask = vpa.exact ? vpa.input_mask : 0xFFFFu;
-            const int n = rsx_vp_decompile_compact_ex(raw.data(), static_cast<uint32_t>(raw.size()),
+            const int n = rsx_vp_decompile_compact_ex(w.data(), vlen,
                                                       0, imask, hlsl_buf.data(), static_cast<uint32_t>(hlsl_buf.size()));
             if (n <= 0) { fail++; continue; }
             const size_t hlen = std::strlen(hlsl_buf.data());
