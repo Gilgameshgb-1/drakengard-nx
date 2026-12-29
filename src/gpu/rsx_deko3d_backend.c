@@ -43,9 +43,9 @@ extern void nx_port_present(unsigned draws);
 #define DE_MAX_DEPTH     128u
 #define DE_MAX_PIPE      4096u
 #define DE_MAX_SH        4096u
-#define DE_MAX_BUF       256u
+#define DE_MAX_BUF       1024u
 #define DE_MAX_QUERIES   1024u
-#define DE_TEX_TABLES    2048u         /* 2048 * 16 = 32768 SRV descriptors */
+#define DE_TEX_TABLES    4096u         /* 4096 * 16 = 65536 SRV descriptors (2048/frame) */
 #define DE_SAMP_TABLES   128u          /* 128 * 16 = 2048 sampler descriptors (< 4096 max) */
 #define DE_VTEX_TABLES   256u          /* 256 * 4 = 1024 VS SRV descriptors */
 #define DE_VSAMP_TABLES  64u           /* 64 * 4 = 256 VS sampler descriptors */
@@ -99,6 +99,7 @@ typedef struct {
 typedef struct {
     int used;
     gpu_buffer buf;
+    uint64_t   va;
     void*      host_data;
     uint32_t   bytes;
 } DeBuf;
@@ -164,6 +165,10 @@ typedef struct {
     gpu_rect       cur_sc;
     int            have_vp;
     int            have_sc;
+    uint32_t       cur_stencil_ref;
+    float          cur_blend_color[4];
+    float          cur_depth_bias_const;
+    float          cur_depth_bias_slope;
     uint32_t       blit_tex_cur;
     float          depth_bounds_min;
     float          depth_bounds_max;
@@ -351,9 +356,20 @@ static gpu_cmd* de_cmd(void)
         s_de.tex_tab_cur = s_de.fi * (DE_TEX_TABLES / DE_NFRAMES);
         s_de.vtex_tab_cur = s_de.fi * (DE_VTEX_TABLES / DE_NFRAMES);
         s_de.last_vs_cb_valid = 0;
-        s_de.cur_pipe = 0;
         s_de.targets_dirty = 1;
         gpu_cmd_set_layout(s_de.cmd, s_de.layout);
+        /* Restore live state across mid-frame flushes so draws are never dropped
+         * or rendered with reset viewport/scissor/stencil/blend/depth state. */
+        if (s_de.cur_pipe && s_de.cur_pipe < DE_MAX_PIPE && s_de.pipe[s_de.cur_pipe].used) {
+            gpu_cmd_set_pipeline(s_de.cmd, s_de.pipe[s_de.cur_pipe].pipe);
+            gpu_cmd_set_depth_bounds(s_de.cmd, s_de.pipe[s_de.cur_pipe].depth_bounds_test ? 1 : 0,
+                                     s_de.depth_bounds_min, s_de.depth_bounds_max);
+        }
+        if (s_de.have_vp) gpu_cmd_set_viewport(s_de.cmd, &s_de.cur_vp);
+        if (s_de.have_sc) gpu_cmd_set_scissor(s_de.cmd, &s_de.cur_sc);
+        gpu_cmd_set_stencil_ref(s_de.cmd, s_de.cur_stencil_ref);
+        gpu_cmd_set_blend_factor(s_de.cmd, s_de.cur_blend_color);
+        gpu_cmd_set_depth_bias(s_de.cmd, s_de.cur_depth_bias_const, 0.0f, s_de.cur_depth_bias_slope);
     }
     return s_de.cmd;
 }
@@ -1420,6 +1436,7 @@ static void de_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 static void de_set_stencil_ref(void* user, u32 ref)
 {
     (void)user;
+    s_de.cur_stencil_ref = ref;
     gpu_cmd_set_stencil_ref(de_cmd(), ref);
 }
 
@@ -1441,6 +1458,7 @@ static void de_set_depth_bounds(void* user, float mn, float mx)
 static void de_set_blend_color(void* user, const float rgba[4])
 {
     (void)user;
+    memcpy(s_de.cur_blend_color, rgba, sizeof s_de.cur_blend_color);
     gpu_cmd_set_blend_factor(de_cmd(), rgba);
 }
 
@@ -1448,6 +1466,8 @@ static void de_set_depth_bias(void* user, float slope, float units, u32 depth_bi
 {
     (void)user;
     const float u = (depth_bits == 16u) ? (units * 256.0f) : units;
+    s_de.cur_depth_bias_const = u;
+    s_de.cur_depth_bias_slope = slope;
     gpu_cmd_set_depth_bias(de_cmd(), u, 0.0f, slope);
 }
 
@@ -1484,6 +1504,79 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
     if (vbytes) gpu_cmd_set_vb(c, 0, s_de.up_va[s_de.fi] + voff, vbytes, stride);
     if (ibytes) {
         gpu_cmd_set_ib(c, s_de.up_va[s_de.fi] + ioff, ibytes, GPU_FORMAT_R32_UINT);
+        gpu_cmd_draw_indexed(c, index_count, 1, 0, 0, 0);
+    } else {
+        gpu_cmd_draw(c, vertex_count, 1, 0, 0);
+    }
+    s_de.draws_this_frame++;
+}
+
+static u32 de_buffer_wrap(void* user, void* data, u32 bytes)
+{
+    (void)user;
+    if (!data || !bytes) return 0;
+    u32 idx = 0;
+    for (uint32_t i = 1; i < DE_MAX_BUF; i++)
+        if (!s_de.buf[i].used) { idx = i; break; }
+    if (!idx) return 0;
+
+    gpu_buffer_desc bd;
+    memset(&bd, 0, sizeof bd);
+    bd.size = (bytes + 255u) & ~255u;
+    bd.use = GPU_USE_VERTEX | GPU_USE_INDEX;
+    bd.memory = GPU_MEM_UPLOAD;
+    bd.state = GPU_STATE_GENERIC_READ;
+    bd.name = "de_vbuf";
+    const gpu_buffer b = gpu_buffer_create(s_de.dev, &bd);
+    if (!GPU_VALID(b)) return 0;
+    void* map = gpu_buffer_map(s_de.dev, b, 0, 0);
+    if (!map) {
+        gpu_buffer_destroy(s_de.dev, b, 0);
+        return 0;
+    }
+    memcpy(map, data, bytes);
+    s_de.buf[idx].used = 1;
+    s_de.buf[idx].buf = b;
+    s_de.buf[idx].va = gpu_buffer_addr(s_de.dev, b);
+    s_de.buf[idx].host_data = data;
+    s_de.buf[idx].bytes = bytes;
+    return idx;
+}
+
+static void de_buffer_release(void* user, u32 buffer)
+{
+    (void)user;
+    if (!buffer || buffer >= DE_MAX_BUF || !s_de.buf[buffer].used) return;
+    if (GPU_VALID(s_de.buf[buffer].buf))
+        gpu_buffer_destroy(s_de.dev, s_de.buf[buffer].buf, s_de.frame_fence[s_de.fi]);
+    if (s_de.buf[buffer].host_data) {
+#ifdef _WIN32
+        _aligned_free(s_de.buf[buffer].host_data);
+#else
+        free(s_de.buf[buffer].host_data);
+#endif
+    }
+    memset(&s_de.buf[buffer], 0, sizeof s_de.buf[buffer]);
+}
+
+static void de_draw_buffer(void* user, rsx_topology topology, u32 buffer,
+                           u32 vb_off, u32 vertex_count, u32 stride,
+                           u32 ib_off, u32 index_count)
+{
+    (void)user;
+    if (!vertex_count || !s_de.cur_pipe || !buffer || buffer >= DE_MAX_BUF || !s_de.buf[buffer].used) return;
+    const DeBuf* db = &s_de.buf[buffer];
+    const uint32_t vbytes = vertex_count * stride;
+    const uint32_t ibytes = index_count ? index_count * 4u : 0u;
+    if ((uint64_t)vb_off + vbytes > db->bytes) return;
+    if (ibytes && (uint64_t)ib_off + ibytes > db->bytes) return;
+
+    gpu_cmd* c = de_cmd();
+    de_commit_targets(c);
+    gpu_cmd_set_topology(c, de_topo(topology));
+    if (vbytes) gpu_cmd_set_vb(c, 0, db->va + vb_off, vbytes, stride);
+    if (ibytes) {
+        gpu_cmd_set_ib(c, db->va + ib_off, ibytes, GPU_FORMAT_R32_UINT);
         gpu_cmd_draw_indexed(c, index_count, 1, 0, 0, 0);
     } else {
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
@@ -1658,6 +1751,9 @@ static const rsx_draw_backend k_deko3d_backend = {
     .set_blend_color       = de_set_blend_color,
     .set_depth_bias        = de_set_depth_bias,
     .draw                  = de_draw,
+    .buffer_wrap           = de_buffer_wrap,
+    .buffer_release        = de_buffer_release,
+    .draw_buffer           = de_draw_buffer,
     .clear_color           = de_clear_color,
     .clear_color_rect      = de_clear_color_rect,
     .clear_depth_stencil   = de_clear_depth_stencil,

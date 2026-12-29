@@ -823,6 +823,16 @@ int main() {
         be->submit_and_wait(be->user, RSX_BE_FLUSH_QUERY_FENCE);
         CHECK(g_st.queries_resolved >= 1, "Occlusion query not resolved");
 
+        /* Mid-frame flush must preserve pipeline/viewport/scissor AND buffer_wrap/draw_buffer must work */
+        void* vmem = _aligned_malloc(4096, 4096);
+        std::memcpy(vmem, verts, sizeof(verts));
+        const u32 vbuf = be->buffer_wrap(be->user, vmem, 4096);
+        CHECK(vbuf != 0, "buffer_wrap failed");
+        const uint32_t draws_before_buf = g_st.draws;
+        be->draw_buffer(be->user, RSX_TOPOLOGY_TRIANGLES, vbuf, 0, 3, 16, 0, 0);
+        CHECK(g_st.draws == draws_before_buf + 1, "draw_buffer after mid-frame flush was dropped!");
+        be->buffer_release(be->user, vbuf);
+
         /* Present */
         be->present(be->user, rt0);
         CHECK(g_st.presents == 1 && s_port_presents == 1, "Present failed");
