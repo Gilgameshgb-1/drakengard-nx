@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #define NAME 24
-#define SLOTS (1u << 15)
+#define SLOTS (1u << 16)
 #define MOST_FILES (SLOTS / 4 * 3)
 #define MAGIC 0x4B505344u          /* "DSPK" */
 #define IDX_MAGIC 0x58495344u      /* "DSIX" */
