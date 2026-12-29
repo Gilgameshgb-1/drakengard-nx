@@ -52,7 +52,6 @@
 #include <stdint.h>
 #include <string.h>
 #include "ppu_vm_page.h"   /* g_ppu_vm_page and its bits */
-#include "ps3emu/vm_cards.h"   /* store cards: every lifted guest store stamps its page */
 
 #ifdef __cplusplus
 extern "C" {
@@ -94,102 +93,78 @@ PPU_VM_INLINE int ppu_vm_store_fast_ok(uint32_t a)
 PPU_VM_INLINE uint8_t vm_fastb_read8(const uint8_t* base, uint64_t ea)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    return *(volatile const uint8_t*)(base + a);
-#else
     if (__builtin_expect(ppu_vm_load_fast_ok(a), 1)) return *(volatile const uint8_t*)(base + a);
     return vm_read8_slow(ea);
-#endif
 }
 PPU_VM_INLINE uint16_t vm_fastb_read16(const uint8_t* base, uint64_t ea)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    uint16_t v;
-    memcpy(&v, base + a, sizeof(v));
-    return __builtin_bswap16(v);
-#else
     if (__builtin_expect(ppu_vm_load_fast_ok(a), 1)) {
-        uint16_t v = *(volatile const uint16_t*)(base + a); return __builtin_bswap16(v);
+        uint16_t v;
+        memcpy(&v, base + a, sizeof(v));
+        return __builtin_bswap16(v);
     }
     return vm_read16_slow(ea);
-#endif
 }
 PPU_VM_INLINE uint32_t vm_fastb_read32(const uint8_t* base, uint64_t ea)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    uint32_t v;
-    memcpy(&v, base + a, sizeof(v));
-    return __builtin_bswap32(v);
-#else
     /* A read of the GCM ref register is not a plain load: the slow path
      * publishes the next queued RSX fence on it (GCM_REFPOLL), and a title
      * spinning on it in cellGcmFinish waits forever without that. Its page
      * has no RD bit. */
     if (__builtin_expect(ppu_vm_load_fast_ok(a), 1)) {
-        uint32_t v = *(volatile const uint32_t*)(base + a); return __builtin_bswap32(v);
+        uint32_t v;
+        memcpy(&v, base + a, sizeof(v));
+        return __builtin_bswap32(v);
     }
     return vm_read32_slow(ea);
-#endif
 }
 PPU_VM_INLINE uint64_t vm_fastb_read64(const uint8_t* base, uint64_t ea)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    uint64_t v;
-    memcpy(&v, base + a, sizeof(v));
-    return __builtin_bswap64(v);
-#else
     if (__builtin_expect(ppu_vm_load_fast_ok(a), 1)) {
-        uint64_t v = *(volatile const uint64_t*)(base + a); return __builtin_bswap64(v);
+        uint64_t v;
+        memcpy(&v, base + a, sizeof(v));
+        return __builtin_bswap64(v);
     }
     return vm_read64_slow(ea);
-#endif
 }
 PPU_VM_INLINE void vm_fastb_write8(uint8_t* base, uint64_t ea, uint8_t v)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    *(volatile uint8_t*)(base + a) = v;
-    vm_card_mark_range(a, 1);
-#else
-    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) { *(volatile uint8_t*)(base + a) = v; vm_card_mark_range(a, 1); return; }
+    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) { *(volatile uint8_t*)(base + a) = v; return; }
     vm_write8_slow(ea, v);
-#endif
 }
 PPU_VM_INLINE void vm_fastb_write16(uint8_t* base, uint64_t ea, uint16_t v)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    *(volatile uint16_t*)(base + a) = __builtin_bswap16(v);
-    vm_card_mark_range(a, 2);
-#else
-    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) { *(volatile uint16_t*)(base + a) = __builtin_bswap16(v); vm_card_mark_range(a, 2); return; }
+    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) {
+        uint16_t b = __builtin_bswap16(v);
+        memcpy(base + a, &b, sizeof(b));
+        return;
+    }
     vm_write16_slow(ea, v);
-#endif
 }
 PPU_VM_INLINE void vm_fastb_write32(uint8_t* base, uint64_t ea, uint32_t v)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    *(volatile uint32_t*)(base + a) = __builtin_bswap32(v);
-    vm_card_mark_range(a, 4);
-#else
-    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) { *(volatile uint32_t*)(base + a) = __builtin_bswap32(v); vm_card_mark_range(a, 4); return; }
+    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) {
+        uint32_t b = __builtin_bswap32(v);
+        memcpy(base + a, &b, sizeof(b));
+        return;
+    }
     vm_write32_slow(ea, v);
-#endif
 }
 PPU_VM_INLINE void vm_fastb_write64(uint8_t* base, uint64_t ea, uint64_t v)
 {
     uint32_t a = (uint32_t)ea;
-#ifdef PPU_VM_DIRECT
-    *(volatile uint64_t*)(base + a) = __builtin_bswap64(v);
-    vm_card_mark_range(a, 8);
-#else
-    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) { *(volatile uint64_t*)(base + a) = __builtin_bswap64(v); vm_card_mark_range(a, 8); return; }
+    if (__builtin_expect(ppu_vm_store_fast_ok(a), 1)) {
+        uint64_t b = __builtin_bswap64(v);
+        memcpy(base + a, &b, sizeof(b));
+        return;
+    }
     vm_write64_slow(ea, v);
-#endif
 }
 /* The same on whatever `vm_base` names where they are used: the global, or
  * a lifted function's local copy of it. */

@@ -91,10 +91,6 @@ typedef struct {
     uint32_t     stride;
     uint32_t     nattr;
     uint8_t      depth_bounds_test;
-    uint8_t      attrs[16];
-    uint32_t     cull, front_ccw, blend_en, sf_rgb, df_rgb, alpha_en, stencil_en, depth_en, depth_wr;
-    char*        dbg_vs;
-    char*        dbg_ps;
 } DePipe;
 
 typedef struct {
@@ -112,6 +108,7 @@ typedef struct {
 
 typedef struct {
     gpu_sampler s[16];
+    uint64_t    hash;
     uint32_t    count;
     uint32_t    lru;
 } DeSampTab;
@@ -189,13 +186,8 @@ typedef struct {
     int            last_vs_cb_valid;
     uint64_t       last_tex_hash;
     int            last_tex_valid;
-    uint32_t       last_tex0;
     uint32_t       draws_this_frame;
     uint32_t       presents;
-    uint32_t       scene_frames;
-    int            ui_dump_frame;
-    float          last_ps_cb[28];
-    uint32_t       last_ps_cb_n;
 
     /* Per-frame occlusion queries + async fenced callbacks */
     gpu_query_pool qpool;
@@ -959,85 +951,6 @@ static void de_texture_upload(void* user, u32 texture, u32 face, u32 mip,
     gpu_cmd_copy_buf_to_tex(c, t->tex, sub, 0, 0, 0, s_de.up_buf[s_de.fi], &fp);
     de_barrier_tex(c, t->tex, &t->st, GPU_STATE_PIXEL_SHADER_RESOURCE);
     s_de.last_tex_valid = 0;
-#ifdef __SWITCH__
-    static int s_bc3_1280_dumped = 0;
-    if (!s_bc3_1280_dumped && mip == 0 && w == 1280u && h == 720u && t->fmt == GPU_FORMAT_BC3_UNORM) {
-        s_bc3_1280_dumped = 1;
-        char ppath[192];
-        snprintf(ppath, sizeof ppath, "%s/t%u_bc3_320x180.ppm", NX_LOG_DIR, texture);
-        FILE* pf = fopen(ppath, "wb");
-        if (pf) {
-            fprintf(pf, "P6\n320 180\n255\n");
-            for (uint32_t by = 0; by < 180u && by < rows; by++) {
-                const uint8_t* brow = s + by * row_bytes;
-                for (uint32_t bx = 0; bx < 320u; bx++) {
-                    const uint8_t* blk = brow + bx * 16u;
-                    const uint8_t a0 = blk[0];
-                    const uint16_t c0 = (uint16_t)blk[8] | ((uint16_t)blk[9] << 8);
-                    const uint8_t r5 = (uint8_t)(((c0 >> 11) & 31u) * 255u / 31u);
-                    const uint8_t g6 = (uint8_t)(((c0 >>  5) & 63u) * 255u / 63u);
-                    const uint8_t b5 = (uint8_t)(( c0        & 31u) * 255u / 31u);
-                    /* Premultiply by alpha0 so transparent areas show black, text shows clearly */
-                    const uint8_t rgb[3] = { (uint8_t)((r5 * a0) / 255u), (uint8_t)((g6 * a0) / 255u), (uint8_t)((b5 * a0) / 255u) };
-                    fwrite(rgb, 1, 3, pf);
-                }
-            }
-            fclose(pf);
-            nx_log("[de-title] dumped %s (row_bytes=%u tight=%u pitch=%u rows=%u)\n", ppath, row_bytes, tight, pitch, rows);
-        }
-    }
-    static int s_bc3_512x32_dumped = 0;
-    if (!s_bc3_512x32_dumped && mip == 0 && w == 512u && h == 32u && t->fmt == GPU_FORMAT_BC3_UNORM) {
-        s_bc3_512x32_dumped = 1;
-        char ppath[192];
-        snprintf(ppath, sizeof ppath, "%s/t%u_bc3_512x32.ppm", NX_LOG_DIR, texture);
-        FILE* pf = fopen(ppath, "wb");
-        if (pf) {
-            uint8_t img[32 * 512 * 3];
-            memset(img, 0, sizeof img);
-            for (uint32_t by = 0; by < 8u && by < rows; by++) {
-                const uint8_t* brow = s + by * row_bytes;
-                for (uint32_t bx = 0; bx < 128u; bx++) {
-                    const uint8_t* blk = brow + bx * 16u;
-                    const uint8_t a0 = blk[0], a1 = blk[1];
-                    uint64_t abits = 0;
-                    for (int k = 0; k < 6; k++) abits |= ((uint64_t)blk[2 + k]) << (8 * k);
-                    const uint16_t c0 = (uint16_t)blk[8] | ((uint16_t)blk[9] << 8);
-                    const uint16_t c1 = (uint16_t)blk[10] | ((uint16_t)blk[11] << 8);
-                    uint8_t cr[4], cg[4], cb[4];
-                    cr[0] = (uint8_t)(((c0 >> 11) & 31u) * 255u / 31u);
-                    cg[0] = (uint8_t)(((c0 >>  5) & 63u) * 255u / 63u);
-                    cb[0] = (uint8_t)(( c0        & 31u) * 255u / 31u);
-                    cr[1] = (uint8_t)(((c1 >> 11) & 31u) * 255u / 31u);
-                    cg[1] = (uint8_t)(((c1 >>  5) & 63u) * 255u / 63u);
-                    cb[1] = (uint8_t)(( c1        & 31u) * 255u / 31u);
-                    cr[2] = (uint8_t)((2u * cr[0] + cr[1]) / 3u); cg[2] = (uint8_t)((2u * cg[0] + cg[1]) / 3u); cb[2] = (uint8_t)((2u * cb[0] + cb[1]) / 3u);
-                    cr[3] = (uint8_t)((cr[0] + 2u * cr[1]) / 3u); cg[3] = (uint8_t)((cg[0] + 2u * cg[1]) / 3u); cb[3] = (uint8_t)((cb[0] + 2u * cb[1]) / 3u);
-                    const uint32_t cbits = (uint32_t)blk[12] | ((uint32_t)blk[13] << 8) | ((uint32_t)blk[14] << 16) | ((uint32_t)blk[15] << 24);
-                    for (uint32_t py = 0; py < 4u; py++) {
-                        for (uint32_t px = 0; px < 4u; px++) {
-                            const uint32_t pi = py * 4u + px;
-                            const uint32_t ac = (uint32_t)((abits >> (3u * pi)) & 7u);
-                            uint8_t av = (ac == 0) ? a0 : (ac == 1) ? a1 :
-                                         (a0 > a1) ? (uint8_t)(((8u - ac) * a0 + (ac - 1u) * a1) / 7u) :
-                                         (ac == 6) ? 0u : (ac == 7) ? 255u : (uint8_t)(((6u - ac) * a0 + (ac - 1u) * a1) / 5u);
-                            const uint32_t ci = (cbits >> (2u * pi)) & 3u;
-                            const uint32_t offp = ((by * 4u + py) * 512u + (bx * 4u + px)) * 3u;
-                            /* Composite over mid-gray (128,128,128) so BOTH black text and white text with alpha are clearly visible! */
-                            img[offp + 0] = (uint8_t)((cr[ci] * av + 128u * (255u - av)) / 255u);
-                            img[offp + 1] = (uint8_t)((cg[ci] * av + 128u * (255u - av)) / 255u);
-                            img[offp + 2] = (uint8_t)((cb[ci] * av + 128u * (255u - av)) / 255u);
-                        }
-                    }
-                }
-            }
-            fprintf(pf, "P6\n512 32\n255\n");
-            fwrite(img, 1, sizeof img, pf);
-            fclose(pf);
-            nx_log("[de-title] dumped %s (row_bytes=%u tight=%u pitch=%u rows=%u)\n", ppath, row_bytes, tight, pitch, rows);
-        }
-    }
-#endif
 }
 
 static void de_texture_release(void* user, u32 texture)
@@ -1503,22 +1416,6 @@ static u32 de_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hl
     s_de.pipe[idx].stride = vertex_stride;
     s_de.pipe[idx].nattr = nattr;
     s_de.pipe[idx].depth_bounds_test = (rs && rs->depth_bounds_test) ? 1u : 0u;
-    for (uint32_t a = 0; a < nattr && a < 16u; a++) s_de.pipe[idx].attrs[a] = (uint8_t)layout->attrs[a];
-    if (rs) {
-        s_de.pipe[idx].cull = rs->cull_enable ? rs->cull_face : 0u;
-        s_de.pipe[idx].front_ccw = rs->front_face;
-        s_de.pipe[idx].blend_en = rs->blend_enable;
-        s_de.pipe[idx].sf_rgb = rs->sf_rgb;
-        s_de.pipe[idx].df_rgb = rs->df_rgb;
-        s_de.pipe[idx].alpha_en = rs->alpha_test_enable;
-        s_de.pipe[idx].stencil_en = rs->stencil_enable;
-        s_de.pipe[idx].depth_en = rs->depth_test;
-        s_de.pipe[idx].depth_wr = rs->depth_write;
-    }
-    if (vertex_stride == 64u && rt_count == 1u && vs_hlsl && ps_hlsl) {
-        s_de.pipe[idx].dbg_vs = strdup(vs_hlsl);
-        s_de.pipe[idx].dbg_ps = strdup(ps_hlsl);
-    }
     pthread_mutex_unlock(&s_de.sh_lk);
     return idx;
 }
@@ -1600,17 +1497,16 @@ static void de_bind_ps_constants(void* user, const void* data, u32 bytes)
     const uint32_t off = de_alloc_up(sz, 256u);
     gpu_cmd* c = de_cmd();
     memcpy(s_de.up_map[s_de.fi] + off, data, bytes);
-    const uint32_t nf = bytes / 4u;
-    s_de.last_ps_cb_n = nf < 28u ? nf : 28u;
-    if (s_de.last_ps_cb_n) memcpy(s_de.last_ps_cb, data, s_de.last_ps_cb_n * 4u);
     gpu_cmd_bind_cb(c, 2, s_de.up_va[s_de.fi] + off);
 }
 
 static uint32_t de_samp_table_find_or_make(DeSampTab* tabs, uint32_t ntabs, uint32_t* lru_clk,
                                            gpu_table_pool pool, const gpu_sampler* s, uint32_t count)
 {
+    const uint64_t sh = de_fnv(14695981039346656037ull, s, count * sizeof(gpu_sampler));
     for (uint32_t i = 0; i < ntabs; i++) {
-        if (tabs[i].count == count && memcmp(tabs[i].s, s, count * sizeof(gpu_sampler)) == 0) {
+        if (tabs[i].count == count && tabs[i].hash == sh &&
+            memcmp(tabs[i].s, s, count * sizeof(gpu_sampler)) == 0) {
             tabs[i].lru = ++(*lru_clk);
             return i * count;
         }
@@ -1619,6 +1515,7 @@ static uint32_t de_samp_table_find_or_make(DeSampTab* tabs, uint32_t ntabs, uint
     for (uint32_t i = 1; i < ntabs; i++)
         if (tabs[i].lru < tabs[best].lru) best = i;
     tabs[best].count = count;
+    tabs[best].hash = sh;
     tabs[best].lru = ++(*lru_clk);
     memcpy(tabs[best].s, s, count * sizeof(gpu_sampler));
     for (uint32_t u = 0; u < count; u++)
@@ -1635,11 +1532,10 @@ static void de_bind_textures(void* user, const u32* textures,
     /* Fast path: hash active texture handles + sampler descriptors to skip
      * redundant 16-slot table writes when consecutive draws share bindings. */
     uint64_t h = de_fnv(14695981039346656037ull, &mask, sizeof mask);
-    for (uint32_t u = 0; u < 16; u++) {
-        if (mask & (1u << u)) {
-            h = de_fnv(h, &textures[u], sizeof(u32));
-            h = de_fnv(h, &samplers[u], sizeof(rsx_be_sampler_desc));
-        }
+    for (uint32_t m = mask & 0xFFFFu; m; m &= m - 1u) {
+        const uint32_t u = (uint32_t)__builtin_ctz(m);
+        h = de_fnv(h, &textures[u], sizeof(u32));
+        h = de_fnv(h, &samplers[u], sizeof(rsx_be_sampler_desc));
     }
     if (s_de.last_tex_valid && s_de.last_tex_hash == h) return;
 
@@ -1679,7 +1575,6 @@ static void de_bind_textures(void* user, const u32* textures,
     gpu_cmd_bind_table(c, 3, gpu_table_ref(s_de.dev, s_de.samp_pool, sbase));
     s_de.last_tex_hash = h;
     s_de.last_tex_valid = 1;
-    s_de.last_tex0 = (mask & 1u) ? textures[0] : 0u;
 }
 
 static void de_bind_vertex_textures(void* user, const u32* textures,
@@ -1812,43 +1707,6 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 90u && s_de.draws_this_frame <= 115u, 0)) {
-        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
-                          ? &s_de.tex[s_de.last_tex0] : NULL;
-        nx_log("[de-title] d%03u pipe=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) sc=(%d,%d,%d,%d) ps_c0=(%.2f,%.2f,%.2f,%.2f) a_ref=%.3f\n",
-               s_de.draws_this_frame, s_de.cur_pipe, vertex_count, index_count, stride,
-               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
-               s_de.cur_sc.left, s_de.cur_sc.top, s_de.cur_sc.right, s_de.cur_sc.bottom,
-               s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[0] : -1.f,
-               s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[1] : -1.f,
-               s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[2] : -1.f,
-               s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[3] : -1.f,
-               s_de.last_ps_cb_n >= 25 ? s_de.last_ps_cb[24] : -1.f);
-        if (s_de.draws_this_frame >= 94u && vertices && stride == 64u && vertex_count >= 4u) {
-            if (s_de.draws_this_frame == 94u && indices && index_count >= 12u) {
-                const DeTex* t0m = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
-                                   ? &s_de.tex[s_de.last_tex0] : NULL;
-                nx_log("[de-title-i] d094 mips=%u idx[0..11]=(%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u)\n",
-                       t0m ? t0m->mips : 0u,
-                       indices[0], indices[1], indices[2], indices[3], indices[4], indices[5],
-                       indices[6], indices[7], indices[8], indices[9], indices[10], indices[11]);
-            }
-            const uint32_t nv = vertex_count < 16u ? vertex_count : 16u;
-            for (uint32_t vi = 0; vi < nv; vi++) {
-                const float* fv = (const float*)((const uint8_t*)vertices + vi * 64u);
-                nx_log("[de-title-v] d%03u v%u pos=(%.1f,%.1f,%.2f,%.2f) col=(%.2f,%.2f,%.2f,%.2f) uv=(%.4f,%.4f)\n",
-                       s_de.draws_this_frame, vi, fv[0], fv[1], fv[2], fv[3],
-                       fv[4], fv[5], fv[6], fv[7], fv[12], fv[13]);
-            }
-            const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
-            if (pp->dbg_ps) {
-                char spath[192];
-                snprintf(spath, sizeof spath, "%s/title_d%u_p%u_ps.hlsl", NX_LOG_DIR, s_de.draws_this_frame, s_de.cur_pipe);
-                FILE* sf = fopen(spath, "wb");
-                if (sf) { fwrite(pp->dbg_ps, 1, strlen(pp->dbg_ps), sf); fclose(sf); }
-            }
-        }
-    }
 }
 
 static u32 de_buffer_wrap(void* user, void* data, u32 bytes)
@@ -1922,16 +1780,6 @@ static void de_draw_buffer(void* user, rsx_topology topology, u32 buffer,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 85u && s_de.draws_this_frame <= 110u, 0)) {
-        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
-                          ? &s_de.tex[s_de.last_tex0] : NULL;
-        const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
-        nx_log("[de-title-b] d%03u pipe=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) nattr=%u(%u,%u,%u,%u) bl=%u(%#x,%#x) at=%u sten=%u dt=%u/%u\n",
-               s_de.draws_this_frame, s_de.cur_pipe, vertex_count, index_count, stride,
-               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
-               pp->nattr, pp->attrs[0], pp->attrs[1], pp->attrs[2], pp->attrs[3],
-               pp->blend_en, pp->sf_rgb, pp->df_rgb, pp->alpha_en, pp->stencil_en, pp->depth_en, pp->depth_wr);
-    }
 }
 
 static void de_clear_color(void* user, u32 surface, const float rgba[4])
@@ -2054,12 +1902,6 @@ static void de_present(void* user, u32 surface)
     s_de.presents++;
     if (s_de.presents == 1 || (s_de.presents % 300) == 0)
         gpu_dk_report(s_de.dev, s_de.presents);
-    if (s_de.draws_this_frame == 96u) {
-        s_de.scene_frames++;
-        s_de.ui_dump_frame = (s_de.scene_frames == 15u) ? 1 : 0;
-    } else {
-        s_de.ui_dump_frame = 0;
-    }
     s_de.draws_this_frame = 0;
     s_de.fi = (fi + 1u) % DE_NFRAMES;
 }

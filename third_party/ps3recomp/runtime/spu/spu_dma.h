@@ -26,7 +26,6 @@
 #include <stdio.h>
 #include "../platform/win32_compat.h"
 #include "../../include/ps3emu/vm_watch.h"
-#include "../../include/ps3emu/vm_cards.h"   /* store cards: SPU PUTs stamp the pages they write */
 
 #ifdef __cplusplus
 extern "C" {
@@ -360,7 +359,6 @@ static inline int mfc_move_fast(spu_context* spu, uint32_t lsa, uint32_t ea, uin
     mfc_copy(ea_ptr, ls_ptr, size);
     if (__builtin_expect(spu_coh_span_reserved(ea, size), 0)) mfc_put_notify_late(spu, ea, size);
     if (g_spu_put_hook) g_spu_put_hook(ea, size);
-    vm_card_mark_range(ea, size);   /* store cards */
     return 1;
 }
 
@@ -1006,7 +1004,6 @@ static int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea,
          * find the pushbuffer; NULL for every title that does not. */
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
-        vm_card_mark_range((uint32_t)ea, size);   /* store cards */
         /* Bink sync-area watch (armed by the PPU barrier probe): log SPU PUTs
          * that touch the per-SPU lane counters. */
         { extern uint32_t g_barrier_sync_watch;
