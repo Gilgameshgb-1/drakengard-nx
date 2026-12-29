@@ -1741,3 +1741,16 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
     lv2_syscall_register(tbl, SYS_PPU_THREAD_GET_STACK_INFORMATION, sys_ppu_thread_get_stack_information);
     lv2_syscall_register(tbl, SYS_PPU_THREAD_RENAME,              sys_ppu_thread_rename);
 }
+
+void ppu_thread_watchdog_log(void)
+{
+    for (int i = 0; i < PPU_THREAD_MAX; i++) {
+        ppu_thread_info* t = &g_ppu_threads[i];
+        if (t->state == PPU_THREAD_STATE_FREE || t->state == PPU_THREAD_STATE_FINISHED) continue;
+        fprintf(stderr, "[freeze-watchdog] ppu tid=%d '%s' st=%d blk=%d lr=0x%08X prof=0x%08X r11=%llu r3=0x%llX\n",
+                i + 1, t->name, t->state, t->blocked,
+                (unsigned)t->ctx.lr, (unsigned)t->prof_pc,
+                (unsigned long long)t->ctx.gpr[11], (unsigned long long)t->ctx.gpr[3]);
+    }
+    fflush(stderr);
+}

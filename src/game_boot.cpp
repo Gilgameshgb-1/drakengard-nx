@@ -65,6 +65,8 @@ int cellGcm_take_flip_pending(void);
 void cellGcm_rsx_process_fifo(void);
 unsigned cellGcm_flip_request_count(void);
 uint32_t cellGcm_user_queue_depth(void);
+void cellGcm_watchdog_log(void);
+void ppu_thread_watchdog_log(void);
 void rsx_deko3d_watchdog_log(void);
 
 /* deko3D RSX backend (rsx_out.c -> rsxc_dk.c, or rsx_draw_engine -> rsx_deko3d_backend.c) */
@@ -80,8 +82,21 @@ void rsx_view_constants_set(int first, int translation);
 
 extern "C" int g_sys_process_exit_called;
 extern "C" int32_t g_sys_process_exit_code;
+extern "C" int (*g_lv2_usleep_hook)(uint32_t lr, uint64_t usec);
 
 namespace {
+
+static volatile uint32_t s_usleep_lr[8];
+static volatile uint32_t s_usleep_us[8];
+static volatile uint32_t s_usleep_idx = 0;
+
+static int drk_usleep_trace(uint32_t lr, uint64_t usec)
+{
+    const uint32_t i = __atomic_fetch_add(&s_usleep_idx, 1u, __ATOMIC_RELAXED) & 7u;
+    s_usleep_lr[i] = lr;
+    s_usleep_us[i] = (uint32_t)usec;
+    return 0;
+}
 
 uint64_t now_us()
 {
@@ -283,6 +298,7 @@ extern "C" int drk_game_boot()
     ppu_sysprx_register();
     ppu_fs_register();
     lv2_init_syscalls();
+    g_lv2_usleep_hook = drk_usleep_trace;
     g_ps3_guest_caller = harness_guest_caller;
     nx_log_drain();
 
@@ -382,12 +398,16 @@ extern "C" int drk_game_boot()
         }
         if (!watchdog_fired && frames > 100 && (now - last_present_us) >= 5000000ull) {
             watchdog_fired = 1;
-            const uint32_t gcm_put = vm_read32(0x40100000u);
-            const uint32_t gcm_get = vm_read32(0x40100004u);
-            const uint32_t gcm_ref = vm_read32(0x40100008u);
-            nx_log("[freeze-watchdog] no present for 5s! frames=%llu fc=%u user_q=%u gcm(put=0x%08X get=0x%08X ref=0x%08X)\n",
-                   (unsigned long long)frames, fc, cellGcm_user_queue_depth(), gcm_put, gcm_get, gcm_ref);
+            nx_log("[freeze-watchdog] no present for 5s! frames=%llu fc=%u\n",
+                   (unsigned long long)frames, fc);
+            cellGcm_watchdog_log();
             if (use_draw_engine) rsx_deko3d_watchdog_log();
+            ppu_thread_watchdog_log();
+            nx_log("[freeze-watchdog] last usleep LRs: %08X(%u) %08X(%u) %08X(%u) %08X(%u) %08X(%u) %08X(%u) %08X(%u) %08X(%u)\n",
+                   s_usleep_lr[0], s_usleep_us[0], s_usleep_lr[1], s_usleep_us[1],
+                   s_usleep_lr[2], s_usleep_us[2], s_usleep_lr[3], s_usleep_us[3],
+                   s_usleep_lr[4], s_usleep_us[4], s_usleep_lr[5], s_usleep_us[5],
+                   s_usleep_lr[6], s_usleep_us[6], s_usleep_lr[7], s_usleep_us[7]);
             nx_log_drain();
         }
         {

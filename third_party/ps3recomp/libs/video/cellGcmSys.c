@@ -5810,3 +5810,20 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
     s_fifo_getoff  = get;
     s_fifo_calloff = 0;
 }
+
+void cellGcm_watchdog_log(void)
+{
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+    const u32 get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4);
+    const u32 ref = vm_read32(GCM_CONTROL_GUEST_ADDR + 8);
+    const u32 ea  = gcm_io2ea(s_fifo_getoff);
+    const u32 w   = ea ? vm_read32(ea) : 0xDEADDEADu;
+    fprintf(stderr,
+            "[freeze-watchdog] gcm: ctrl=0x%08X put=0x%08X get=0x%08X getoff=0x%08X(ea=0x%08X w=0x%08X) ref=0x%08X "
+            "flip_st=%u flip_pend=%d flip_dir=%d pos_flip=0x%08X user_q=%u user_opd=0x%08X qf_pend=%d park=0x%08X\n",
+            GCM_CONTROL_GUEST_ADDR, put, get, s_fifo_getoff, ea, w, ref,
+            (unsigned)s_flip_status, (int)s_flip_pending, (int)s_flip_direct_pending,
+            (unsigned)s_pos_flip_io, cellGcm_user_queue_depth(), (unsigned)s_user_handler_opd,
+            (int)g_rsx_qfence.pending, (unsigned)park_off);
+    fflush(stderr);
+}

@@ -986,6 +986,56 @@ static void de_texture_upload(void* user, u32 texture, u32 face, u32 mip,
             nx_log("[de-title] dumped %s (row_bytes=%u tight=%u pitch=%u rows=%u)\n", ppath, row_bytes, tight, pitch, rows);
         }
     }
+    static int s_bc3_512x32_dumped = 0;
+    if (!s_bc3_512x32_dumped && mip == 0 && w == 512u && h == 32u && t->fmt == GPU_FORMAT_BC3_UNORM) {
+        s_bc3_512x32_dumped = 1;
+        char ppath[192];
+        snprintf(ppath, sizeof ppath, "%s/t%u_bc3_512x32.ppm", NX_LOG_DIR, texture);
+        FILE* pf = fopen(ppath, "wb");
+        if (pf) {
+            uint8_t img[32 * 512 * 3];
+            memset(img, 0, sizeof img);
+            for (uint32_t by = 0; by < 8u && by < rows; by++) {
+                const uint8_t* brow = s + by * row_bytes;
+                for (uint32_t bx = 0; bx < 128u; bx++) {
+                    const uint8_t* blk = brow + bx * 16u;
+                    const uint8_t a0 = blk[0], a1 = blk[1];
+                    uint64_t abits = 0;
+                    for (int k = 0; k < 6; k++) abits |= ((uint64_t)blk[2 + k]) << (8 * k);
+                    const uint16_t c0 = (uint16_t)blk[8] | ((uint16_t)blk[9] << 8);
+                    const uint16_t c1 = (uint16_t)blk[10] | ((uint16_t)blk[11] << 8);
+                    uint8_t cr[4], cg[4], cb[4];
+                    cr[0] = (uint8_t)(((c0 >> 11) & 31u) * 255u / 31u);
+                    cg[0] = (uint8_t)(((c0 >>  5) & 63u) * 255u / 63u);
+                    cb[0] = (uint8_t)(( c0        & 31u) * 255u / 31u);
+                    cr[1] = (uint8_t)(((c1 >> 11) & 31u) * 255u / 31u);
+                    cg[1] = (uint8_t)(((c1 >>  5) & 63u) * 255u / 63u);
+                    cb[1] = (uint8_t)(( c1        & 31u) * 255u / 31u);
+                    cr[2] = (uint8_t)((2u * cr[0] + cr[1]) / 3u); cg[2] = (uint8_t)((2u * cg[0] + cg[1]) / 3u); cb[2] = (uint8_t)((2u * cb[0] + cb[1]) / 3u);
+                    cr[3] = (uint8_t)((cr[0] + 2u * cr[1]) / 3u); cg[3] = (uint8_t)((cg[0] + 2u * cg[1]) / 3u); cb[3] = (uint8_t)((cb[0] + 2u * cb[1]) / 3u);
+                    const uint32_t cbits = (uint32_t)blk[12] | ((uint32_t)blk[13] << 8) | ((uint32_t)blk[14] << 16) | ((uint32_t)blk[15] << 24);
+                    for (uint32_t py = 0; py < 4u; py++) {
+                        for (uint32_t px = 0; px < 4u; px++) {
+                            const uint32_t pi = py * 4u + px;
+                            const uint32_t ac = (uint32_t)((abits >> (3u * pi)) & 7u);
+                            uint8_t av = (ac == 0) ? a0 : (ac == 1) ? a1 :
+                                         (a0 > a1) ? (uint8_t)(((8u - ac) * a0 + (ac - 1u) * a1) / 7u) :
+                                         (ac == 6) ? 0u : (ac == 7) ? 255u : (uint8_t)(((6u - ac) * a0 + (ac - 1u) * a1) / 5u);
+                            const uint32_t ci = (cbits >> (2u * pi)) & 3u;
+                            const uint32_t offp = ((by * 4u + py) * 512u + (bx * 4u + px)) * 3u;
+                            img[offp + 0] = (uint8_t)((cr[ci] * av) / 255u);
+                            img[offp + 1] = (uint8_t)((cg[ci] * av) / 255u);
+                            img[offp + 2] = (uint8_t)((cb[ci] * av) / 255u);
+                        }
+                    }
+                }
+            }
+            fprintf(pf, "P6\n512 32\n255\n");
+            fwrite(img, 1, sizeof img, pf);
+            fclose(pf);
+            nx_log("[de-title] dumped %s (row_bytes=%u tight=%u pitch=%u rows=%u)\n", ppath, row_bytes, tight, pitch, rows);
+        }
+    }
 #endif
 }
 
@@ -1761,7 +1811,7 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
-    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 85u && s_de.draws_this_frame <= 110u, 0)) {
+    if (__builtin_expect(s_de.ui_dump_frame && s_de.draws_this_frame >= 90u && s_de.draws_this_frame <= 115u, 0)) {
         const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
                           ? &s_de.tex[s_de.last_tex0] : NULL;
         nx_log("[de-title] d%03u pipe=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) sc=(%d,%d,%d,%d) ps_c0=(%.2f,%.2f,%.2f,%.2f) a_ref=%.3f\n",
@@ -1773,12 +1823,20 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
                s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[2] : -1.f,
                s_de.last_ps_cb_n >= 4 ? s_de.last_ps_cb[3] : -1.f,
                s_de.last_ps_cb_n >= 25 ? s_de.last_ps_cb[24] : -1.f);
-        if (vertices && stride == 64u && vertex_count >= 4u) {
-            for (uint32_t vi = 0; vi < 4u; vi++) {
+        if (s_de.draws_this_frame >= 94u && vertices && stride == 64u && vertex_count >= 4u) {
+            const uint32_t nv = vertex_count < 16u ? vertex_count : 16u;
+            for (uint32_t vi = 0; vi < nv; vi++) {
                 const float* fv = (const float*)((const uint8_t*)vertices + vi * 64u);
                 nx_log("[de-title-v] d%03u v%u pos=(%.1f,%.1f,%.2f,%.2f) col=(%.2f,%.2f,%.2f,%.2f) uv=(%.4f,%.4f)\n",
                        s_de.draws_this_frame, vi, fv[0], fv[1], fv[2], fv[3],
                        fv[4], fv[5], fv[6], fv[7], fv[12], fv[13]);
+            }
+            const DePipe* pp = &s_de.pipe[s_de.cur_pipe];
+            if (pp->dbg_ps) {
+                char spath[192];
+                snprintf(spath, sizeof spath, "%s/title_d%u_p%u_ps.hlsl", NX_LOG_DIR, s_de.draws_this_frame, s_de.cur_pipe);
+                FILE* sf = fopen(spath, "wb");
+                if (sf) { fwrite(pp->dbg_ps, 1, strlen(pp->dbg_ps), sf); fclose(sf); }
             }
         }
     }
@@ -1987,9 +2045,9 @@ static void de_present(void* user, u32 surface)
     s_de.presents++;
     if (s_de.presents == 1 || (s_de.presents % 300) == 0)
         gpu_dk_report(s_de.dev, s_de.presents);
-    if (s_de.draws_this_frame >= 94u && s_de.draws_this_frame <= 110u) {
+    if (s_de.draws_this_frame == 96u) {
         s_de.scene_frames++;
-        s_de.ui_dump_frame = (s_de.scene_frames == 30u) ? 1 : 0;
+        s_de.ui_dump_frame = (s_de.scene_frames == 15u) ? 1 : 0;
     } else {
         s_de.ui_dump_frame = 0;
     }
