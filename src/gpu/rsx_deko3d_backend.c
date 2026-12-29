@@ -78,7 +78,9 @@ typedef struct {
     gpu_view    dsv;
     uint32_t    w, h;
     gpu_state   st;
-    uint32_t    snap_tex_h;  /* lazy depth_snapshot DeTex handle */
+    uint32_t    snap_tex_h;      /* lazy depth_snapshot DeTex handle */
+    uint32_t    snap_rgba8_h;    /* lazy depth_snapshot_rgba8 DeTex handle */
+    gpu_view    snap_rgba8_rtv;
 } DeDepth;
 
 typedef struct {
@@ -125,6 +127,7 @@ typedef struct {
     gpu_layout     blit_layout;
     gpu_layout_desc blit_layout_desc;
     gpu_pipeline   blit_pipe;
+    gpu_pipeline   d2c_pipe;
 
     gpu_table_pool tex_pool;
     gpu_table_pool samp_pool;
@@ -157,6 +160,11 @@ typedef struct {
     uint32_t       cur_ds;
     int            targets_dirty;
     uint32_t       cur_pipe;
+    gpu_viewport   cur_vp;
+    gpu_rect       cur_sc;
+    int            have_vp;
+    int            have_sc;
+    uint32_t       blit_tex_cur;
     float          depth_bounds_min;
     float          depth_bounds_max;
     uint64_t       last_vs_cb_va;
@@ -601,8 +609,8 @@ static int de_init(void* user, u32 width, u32 height)
     s_de.blit_layout = gpu_layout_create(s_de.dev, bld);
 
     memset(&pd, 0, sizeof pd);
-    pd.kind = GPU_TABLE_TEX; pd.count = 8; pd.nregions = 1;
-    pd.region[0] = (gpu_table_region){ 0, 8, 1 };
+    pd.kind = GPU_TABLE_TEX; pd.count = 64; pd.nregions = 1;
+    pd.region[0] = (gpu_table_region){ 0, 64, 1 };
     s_de.blit_tex_pool = gpu_table_pool_create(s_de.dev, &pd);
 
     memset(&pd, 0, sizeof pd);
@@ -630,18 +638,29 @@ static int de_init(void* user, u32 width, u32 height)
         "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
         "    return float4(t0.Sample(s0, uv).rgb, 1.0);\n"
         "}\n";
-    gpu_sc_blob bvs_spv = {0}, bps_spv = {0};
+    static const char k_d2c_ps[] =
+        "Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
+        "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
+        "    uint d = (uint)(saturate(t0.Sample(s0, uv).r) * 16777215.0 + 0.5);\n"
+        "    return float4(((d >> 8) & 255u) / 255.0, (d & 255u) / 255.0, 0.0, ((d >> 16) & 255u) / 255.0);\n"
+        "}\n";
+    gpu_sc_blob bvs_spv = {0}, bps_spv = {0}, d2c_spv = {0};
     char msg[256] = {0};
     void* bvs_dk = NULL; size_t bvs_sz = 0;
     void* bps_dk = NULL; size_t bps_sz = 0;
+    void* d2c_dk = NULL; size_t d2c_sz = 0;
     if (gpu_sc_compile_layout(GPU_SC_SPV, GPU_SC_VS, k_blit_vs, sizeof(k_blit_vs) - 1, "de_bvs", "main",
                               bld, GPU_SC_NO_CACHE, &bvs_spv, msg, sizeof msg) == GPU_SC_OK)
         gpu_dk_sc_dksh(GPU_SC_VS, (const uint32_t*)bvs_spv.data, bvs_spv.size / 4, bld, 0, &bvs_dk, &bvs_sz, msg, sizeof msg);
     if (gpu_sc_compile_layout(GPU_SC_SPV, GPU_SC_PS, k_blit_ps, sizeof(k_blit_ps) - 1, "de_bps", "main",
                               bld, GPU_SC_NO_CACHE, &bps_spv, msg, sizeof msg) == GPU_SC_OK)
         gpu_dk_sc_dksh(GPU_SC_PS, (const uint32_t*)bps_spv.data, bps_spv.size / 4, bld, 0, &bps_dk, &bps_sz, msg, sizeof msg);
+    if (gpu_sc_compile_layout(GPU_SC_SPV, GPU_SC_PS, k_d2c_ps, sizeof(k_d2c_ps) - 1, "de_d2c", "main",
+                              bld, GPU_SC_NO_CACHE, &d2c_spv, msg, sizeof msg) == GPU_SC_OK)
+        gpu_dk_sc_dksh(GPU_SC_PS, (const uint32_t*)d2c_spv.data, d2c_spv.size / 4, bld, 0, &d2c_dk, &d2c_sz, msg, sizeof msg);
     gpu_sc_blob_release(&bvs_spv);
     gpu_sc_blob_release(&bps_spv);
+    gpu_sc_blob_release(&d2c_spv);
     if (bvs_dk && bps_dk) {
         gpu_shader_desc sv = { GPU_STAGE_VS, GPU_CODE_DKSH, bvs_dk, bvs_sz, "main" };
         gpu_shader_desc sp = { GPU_STAGE_PS, GPU_CODE_DKSH, bps_dk, bps_sz, "main" };
@@ -659,10 +678,15 @@ static int de_init(void* user, u32 width, u32 height)
         gpd.rt_format[0] = GPU_FORMAT_R8G8B8A8_UNORM;
         gpd.samples = 1; gpd.sample_mask = 0xFFFFFFFFu;
         s_de.blit_pipe = gpu_pipeline_create(s_de.dev, &gpd, 0, NULL);
+        if (d2c_dk) {
+            gpu_shader_desc sd2c = { GPU_STAGE_PS, GPU_CODE_DKSH, d2c_dk, d2c_sz, "main" };
+            gpd.ps = gpu_shader_create(s_de.dev, &sd2c);
+            s_de.d2c_pipe = gpu_pipeline_create(s_de.dev, &gpd, 0, NULL);
+        }
     }
-    free(bvs_dk); free(bps_dk);
-    nx_log("[de-dk] rsx_draw_engine deko3D backend ready (%ux%u, blit=%u)\n",
-           s_de.win_w, s_de.win_h, s_de.blit_pipe.v);
+    free(bvs_dk); free(bps_dk); free(d2c_dk);
+    nx_log("[de-dk] rsx_draw_engine deko3D backend ready (%ux%u, blit=%u, d2c=%u)\n",
+           s_de.win_w, s_de.win_h, s_de.blit_pipe.v, s_de.d2c_pipe.v);
     return 0;
 }
 
@@ -908,6 +932,7 @@ static void de_depth_target_release(void* user, u32 depth)
     if (!depth || depth >= DE_MAX_DEPTH || !s_de.depth[depth].used) return;
     DeDepth* ds = &s_de.depth[depth];
     if (ds->snap_tex_h) de_texture_release(user, ds->snap_tex_h);
+    if (ds->snap_rgba8_h) de_texture_release(user, ds->snap_rgba8_h);
     if (GPU_VALID(ds->tex)) gpu_texture_destroy(s_de.dev, ds->tex, s_de.frame_fence[s_de.fi]);
     memset(ds, 0, sizeof *ds);
 }
@@ -955,6 +980,80 @@ static u32 de_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
     de_barrier_tex(c, snap->tex, &snap->st, GPU_STATE_PIXEL_SHADER_RESOURCE);
     de_barrier_tex(c, ds->tex, &ds->st, prev);
     return ds->snap_tex_h;
+}
+
+static u32 de_depth_snapshot_rgba8(void* user, u32 depth, u32 w, u32 h)
+{
+    if (!s_de.d2c_pipe.v || !depth || depth >= DE_MAX_DEPTH || !s_de.depth[depth].used) return 0;
+    const u32 dsnap = de_depth_snapshot(user, depth, w, h);
+    if (!dsnap) return 0;
+    DeDepth* ds = &s_de.depth[depth];
+    DeTex* src = &s_de.tex[dsnap];
+    const uint32_t cw = src->w, ch = src->h;
+    if (ds->snap_rgba8_h) {
+        DeTex* old = &s_de.tex[ds->snap_rgba8_h];
+        if (old->w != cw || old->h != ch) {
+            de_texture_release(user, ds->snap_rgba8_h);
+            ds->snap_rgba8_h = 0;
+        }
+    }
+    if (!ds->snap_rgba8_h) {
+        const u32 idx = de_alloc_tex_slot();
+        if (!idx) return 0;
+        DeTex* t = &s_de.tex[idx];
+        t->fmt = t->srv_fmt = GPU_FORMAT_R8G8B8A8_UNORM;
+        t->w = cw; t->h = ch; t->mips = 1; t->faces = 1;
+        t->swizzle = GPU_SWIZZLE_IDENTITY;
+        t->st = GPU_STATE_RENDER_TARGET;
+        gpu_texture_desc td;
+        memset(&td, 0, sizeof td);
+        td.width = cw; td.height = ch; td.layers = 1; td.mips = 1;
+        td.format = GPU_FORMAT_R8G8B8A8_UNORM; td.samples = 1;
+        td.use = GPU_USE_RT | GPU_USE_SAMPLED;
+        td.state = GPU_STATE_RENDER_TARGET;
+        t->tex = gpu_texture_create(s_de.dev, &td);
+        if (!GPU_VALID(t->tex)) { t->used = 0; return 0; }
+        gpu_view_desc vd;
+        memset(&vd, 0, sizeof vd);
+        vd.texture = t->tex; vd.kind = GPU_VIEW_RTV; vd.dim = GPU_DIM_2D;
+        vd.format = GPU_FORMAT_R8G8B8A8_UNORM;
+        ds->snap_rgba8_rtv = gpu_view_get(s_de.dev, &vd);
+        ds->snap_rgba8_h = idx;
+    }
+    DeTex* dst = &s_de.tex[ds->snap_rgba8_h];
+    gpu_cmd* c = de_cmd();
+    de_barrier_tex(c, dst->tex, &dst->st, GPU_STATE_RENDER_TARGET);
+    gpu_view_desc svd;
+    memset(&svd, 0, sizeof svd);
+    svd.texture = src->tex; svd.kind = GPU_VIEW_SRV; svd.dim = GPU_DIM_2D;
+    svd.mips = 1; svd.format = GPU_FORMAT_R24_UNORM_X8_TYPELESS; svd.swizzle = GPU_SWIZZLE_IDENTITY;
+    const uint32_t bslot = 8u + ((s_de.blit_tex_cur++) % 56u);
+    gpu_table_write_tex(s_de.dev, s_de.blit_tex_pool, bslot, &svd);
+    gpu_pass p;
+    memset(&p, 0, sizeof p);
+    p.nrt = 1; p.rt[0] = ds->snap_rgba8_rtv;
+    gpu_cmd_pass_begin(c, &p);
+    gpu_viewport vp = { 0, 0, (float)cw, (float)ch, 0.0f, 1.0f };
+    gpu_rect sc = { 0, 0, (int32_t)cw, (int32_t)ch };
+    gpu_cmd_set_viewport(c, &vp);
+    gpu_cmd_set_scissor(c, &sc);
+    gpu_cmd_set_layout(c, s_de.blit_layout);
+    gpu_cmd_set_pipeline(c, s_de.d2c_pipe);
+    gpu_cmd_set_table_pools(c, s_de.blit_tex_pool, s_de.blit_samp_pool);
+    gpu_cmd_bind_table(c, 0, gpu_table_ref(s_de.dev, s_de.blit_tex_pool, bslot));
+    gpu_cmd_bind_table(c, 1, gpu_table_ref(s_de.dev, s_de.blit_samp_pool, 0));
+    gpu_cmd_set_topology(c, GPU_TOPO_TRIANGLELIST);
+    gpu_cmd_draw(c, 3, 1, 0, 0);
+    de_barrier_tex(c, dst->tex, &dst->st, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    /* Restore main RSX layout, pipeline, viewport, scissor, and mark targets dirty */
+    gpu_cmd_set_layout(c, s_de.layout);
+    if (s_de.cur_pipe && s_de.cur_pipe < DE_MAX_PIPE && s_de.pipe[s_de.cur_pipe].used)
+        gpu_cmd_set_pipeline(c, s_de.pipe[s_de.cur_pipe].pipe);
+    if (s_de.have_vp) gpu_cmd_set_viewport(c, &s_de.cur_vp);
+    if (s_de.have_sc) gpu_cmd_set_scissor(c, &s_de.cur_sc);
+    if (s_de.last_vs_cb_valid) gpu_cmd_bind_cb(c, 0, s_de.last_vs_cb_va);
+    s_de.targets_dirty = 1;
+    return ds->snap_rgba8_h;
 }
 
 static u32 de_query_begin(void* user)
@@ -1289,6 +1388,8 @@ static void de_set_viewport(void* user, float x, float y, float w, float h)
 {
     (void)user;
     gpu_viewport vp = { x, y, w, h, 0.0f, 1.0f };
+    s_de.cur_vp = vp;
+    s_de.have_vp = 1;
     gpu_cmd_set_viewport(de_cmd(), &vp);
 }
 
@@ -1296,6 +1397,8 @@ static void de_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 {
     (void)user;
     gpu_rect sc = { (int32_t)x, (int32_t)y, (int32_t)(x + w), (int32_t)(y + h) };
+    s_de.cur_sc = sc;
+    s_de.have_sc = 1;
     gpu_cmd_set_scissor(de_cmd(), &sc);
 }
 
@@ -1519,6 +1622,7 @@ static const rsx_draw_backend k_deko3d_backend = {
     .depth_target_create   = de_depth_target_create,
     .depth_target_release  = de_depth_target_release,
     .depth_snapshot        = de_depth_snapshot,
+    .depth_snapshot_rgba8  = de_depth_snapshot_rgba8,
     .color_snapshot        = de_color_snapshot,
     .query_begin           = de_query_begin,
     .query_set             = de_query_set,

@@ -806,8 +806,9 @@ int main() {
         be->clear_depth_stencil_rect(be->user, ds0, RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL, 1.0f, 0, 0, 0, 512, 512);
         CHECK(g_st.clears_color_rect == 1 && g_st.clears_depth_rect == 1, "Scissored rect clears failed");
         const u32 dsnap = be->depth_snapshot(be->user, ds0, 512, 512);
+        const u32 dsnap8 = be->depth_snapshot_rgba8(be->user, ds0, 512, 512);
         const u32 csnap = be->color_snapshot(be->user, rt0);
-        CHECK(dsnap != 0 && csnap != 0, "depth/color snapshot failed");
+        CHECK(dsnap != 0 && dsnap8 != 0 && csnap != 0, "depth/depth_rgba8/color snapshot failed");
 
         const u32 q = be->query_begin(be->user);
         be->query_set(be->user, q);
