@@ -119,6 +119,7 @@ typedef struct {
 
 typedef struct {
     gpu_fence fence;
+    uint32_t  q_fi;
     void (*done)(void* arg);
     void* arg;
 } DeFencedCb;
@@ -196,7 +197,12 @@ typedef struct {
     DePendingQ     q_pend[DE_NFRAMES][DE_Q_PER_FRAME];
     uint32_t       q_pend_n[DE_NFRAMES];
     DeFencedCb     fenced[DE_MAX_FENCED];
-    uint32_t       fenced_n;
+    uint32_t       fenced_head, fenced_tail;
+    pthread_mutex_t fenced_lk;
+    pthread_cond_t  fenced_cv;
+    pthread_t       fenced_thr;
+    int             fenced_stop;
+    int             fenced_started;
 
     /* Resource tables (1-based handles) */
     DeTex          tex[DE_MAX_TEX];
@@ -377,43 +383,64 @@ static gpu_sampler de_get_sampler(const rsx_be_sampler_desc* s)
 
 static void de_flush_queries_slot(uint32_t fi)
 {
+    pthread_mutex_lock(&s_de.fenced_lk);
     const uint32_t n = s_de.q_pend_n[fi];
     if (!n || !s_de.qrb_map) {
         s_de.q_pend_n[fi] = 0;
         s_de.q_used[fi] = 0;
+        pthread_mutex_unlock(&s_de.fenced_lk);
         return;
     }
-    /* Refresh CPU cache for readback buffer before reading resolved counts */
+    DePendingQ tmp[DE_Q_PER_FRAME];
+    memcpy(tmp, s_de.q_pend[fi], n * sizeof(DePendingQ));
+    s_de.q_pend_n[fi] = 0;
+    s_de.q_used[fi] = 0;
+    pthread_mutex_unlock(&s_de.fenced_lk);
+
     (void)gpu_buffer_map(s_de.dev, s_de.qrb,
                          (uint64_t)(fi * DE_Q_PER_FRAME) * sizeof(uint64_t),
                          (uint64_t)DE_Q_PER_FRAME * sizeof(uint64_t));
     for (uint32_t i = 0; i < n; i++) {
-        const uint32_t qi = s_de.q_pend[fi][i].q_idx;
+        const uint32_t qi = tmp[i].q_idx;
         const uint64_t cnt = s_de.qrb_map[qi];
-        rsx_draw_engine_query_result(s_de.q_pend[fi][i].report_idx, cnt);
+        rsx_draw_engine_query_result(tmp[i].report_idx, cnt);
     }
-    s_de.q_pend_n[fi] = 0;
-    s_de.q_used[fi] = 0;
+}
+
+static void* de_fence_watcher_fn(void* arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&s_de.fenced_lk);
+        while (s_de.fenced_head == s_de.fenced_tail && !s_de.fenced_stop)
+            pthread_cond_wait(&s_de.fenced_cv, &s_de.fenced_lk);
+        if (s_de.fenced_head == s_de.fenced_tail && s_de.fenced_stop) {
+            pthread_mutex_unlock(&s_de.fenced_lk);
+            break;
+        }
+        DeFencedCb cb = s_de.fenced[s_de.fenced_head];
+        s_de.fenced_head = (s_de.fenced_head + 1u) % DE_MAX_FENCED;
+        pthread_mutex_unlock(&s_de.fenced_lk);
+
+        if (cb.fence && s_de.dev)
+            gpu_fence_wait(s_de.dev, cb.fence, 5000);
+        if (cb.q_fi < DE_NFRAMES)
+            de_flush_queries_slot(cb.q_fi);
+        if (cb.done)
+            cb.done(cb.arg);
+    }
+    return NULL;
 }
 
 static void de_retire_fenced(int wait_all)
 {
-    if (!s_de.fenced_n || !s_de.dev) return;
-    gpu_fence done_f = wait_all ? UINT64_MAX : gpu_fence_completed(s_de.dev);
-    uint32_t keep = 0;
-    for (uint32_t i = 0; i < s_de.fenced_n; i++) {
-        DeFencedCb cb = s_de.fenced[i];
-        if (wait_all && cb.fence) {
-            gpu_fence_wait(s_de.dev, cb.fence, 5000);
-            done_f = UINT64_MAX;
-        }
-        if (!cb.fence || done_f >= cb.fence) {
-            if (cb.done) cb.done(cb.arg);
-        } else {
-            s_de.fenced[keep++] = cb;
-        }
-    }
-    s_de.fenced_n = keep;
+    if (!wait_all || !s_de.fenced_started) return;
+    pthread_mutex_lock(&s_de.fenced_lk);
+    s_de.fenced_stop = 1;
+    pthread_cond_broadcast(&s_de.fenced_cv);
+    pthread_mutex_unlock(&s_de.fenced_lk);
+    pthread_join(s_de.fenced_thr, NULL);
+    s_de.fenced_started = 0;
 }
 
 static gpu_cmd* de_cmd(void)
@@ -462,7 +489,6 @@ static void de_submit_and_wait(void* user, u32 reason)
             }
             de_flush_queries_slot(i);
         }
-        de_retire_fenced(1);
         return;
     }
     if (s_de.q_active) {
@@ -485,16 +511,15 @@ static void de_submit_and_wait(void* user, u32 reason)
     if (f) gpu_fence_wait(s_de.dev, f, 5000);
     s_de.frame_fence[fi] = 0;
     for (uint32_t i = 0; i < DE_NFRAMES; i++) de_flush_queries_slot(i);
-    de_retire_fenced(1);
 }
 
 static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
 {
     (void)user;
-    de_retire_fenced(0);
     const uint32_t fi = s_de.fi;
     const uint32_t qbase = fi * DE_Q_PER_FRAME;
     gpu_fence f = 0;
+    uint32_t q_slot = UINT32_MAX;
     if (s_de.cmd) {
         if (s_de.q_active) {
             gpu_cmd_query_end(s_de.cmd, s_de.qpool, s_de.q_active - 1u);
@@ -503,6 +528,7 @@ static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
         if (s_de.q_used[fi] && GPU_VALID(s_de.qpool) && GPU_VALID(s_de.qrb)) {
             gpu_cmd_query_resolve(s_de.cmd, s_de.qpool, qbase, s_de.q_used[fi],
                                   s_de.qrb, (uint64_t)qbase * sizeof(uint64_t));
+            q_slot = fi;
         }
         gpu_cmd_end(s_de.dev, s_de.cmd);
         gpu_submit_desc sd;
@@ -518,16 +544,25 @@ static void de_submit_fenced(void* user, void (*done)(void* arg), void* arg)
     } else {
         const uint32_t prev = (fi + DE_NFRAMES - 1u) % DE_NFRAMES;
         f = s_de.frame_fence[prev];
+        q_slot = prev;
     }
-    if (done) {
-        if (!f || gpu_fence_completed(s_de.dev) >= f) {
-            done(arg);
-        } else if (s_de.fenced_n < DE_MAX_FENCED) {
-            s_de.fenced[s_de.fenced_n++] = (DeFencedCb){ f, done, arg };
-        } else {
-            gpu_fence_wait(s_de.dev, f, 5000);
-            done(arg);
-        }
+    if (!f || gpu_fence_completed(s_de.dev) >= f) {
+        if (q_slot < DE_NFRAMES) de_flush_queries_slot(q_slot);
+        if (done) done(arg);
+        return;
+    }
+    pthread_mutex_lock(&s_de.fenced_lk);
+    const uint32_t next = (s_de.fenced_tail + 1u) % DE_MAX_FENCED;
+    if (s_de.fenced_started && next != s_de.fenced_head) {
+        s_de.fenced[s_de.fenced_tail] = (DeFencedCb){ f, q_slot, done, arg };
+        s_de.fenced_tail = next;
+        pthread_cond_signal(&s_de.fenced_cv);
+        pthread_mutex_unlock(&s_de.fenced_lk);
+    } else {
+        pthread_mutex_unlock(&s_de.fenced_lk);
+        gpu_fence_wait(s_de.dev, f, 5000);
+        if (q_slot < DE_NFRAMES) de_flush_queries_slot(q_slot);
+        if (done) done(arg);
     }
 }
 
@@ -633,6 +668,10 @@ static int de_init(void* user, u32 width, u32 height)
     memset(&s_de, 0, sizeof s_de);
     s_de.depth_bounds_max = 1.0f;
     pthread_mutex_init(&s_de.sh_lk, NULL);
+    pthread_mutex_init(&s_de.fenced_lk, NULL);
+    pthread_cond_init(&s_de.fenced_cv, NULL);
+    if (pthread_create(&s_de.fenced_thr, NULL, de_fence_watcher_fn, NULL) == 0)
+        s_de.fenced_started = 1;
     s_de.win_w = width ? width : 1280u;
     s_de.win_h = height ? height : 720u;
 
@@ -825,6 +864,7 @@ static int de_init(void* user, u32 width, u32 height)
 static void de_shutdown(void* user)
 {
     de_submit_and_wait(user, RSX_BE_FLUSH_SHUTDOWN);
+    de_retire_fenced(1);
     dks_flush();
     if (s_de.dev) {
         gpu_destroy(s_de.dev);
