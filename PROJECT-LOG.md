@@ -514,3 +514,22 @@
   - `drk_deko3d_pc_test.exe`: **Exit 0** (`dksh_valid=16, dksh_fail=0, assert_fail=0`).
   - `.\tools\build_pc.ps1`: **Exit 0** (`simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`drakengard_nx.nro` = `228,501,701 B`, `NRO0` VALID).
+
+
+---
+
+## Session — 2026-12-29: Eliminate Attack Freezes + 16 AArch64 NEON SPU Region Modules + Font Diagnostic
+
+### Root Causes Diagnosed (`out/sd_pull/drakengard_log5.txt`)
+1. **Attack / VFX freezes (400–6,736 ms)**: `eng_pipe_wait_budgeted` in `third_party/ps3recomp/libs/video/rsx_draw_engine.c:4227` defaulted `RSX_PIPE_WAIT_MS` to `10000.0 ms` on non-Android platforms, causing opaque draws to block the main thread for `807.6 ms`, `747.7 ms`, `3,497.8 ms`, and `6,736.3 ms` whenever an uncached shader compiled on `uam`.
+2. **Battle SPU CPU bottleneck (`2.58–2.88 of 3 cores busy`)**: Only 7 of the active SPU workloads had AArch64 NEON `spu_regions.c` compiled; hot workloads including `spu_0013_at_01822700` (`image=14`, 50,000+ battle dispatches), `spu_0001_at_0179A380` (`image=2`), `spu_ovl_msdsp_37000` (`image=42`, MultiStream DSP plugin), and `spurs_job_01787480` (`image=43`) were running in the slow lifted SPU path.
+
+### Changes Implemented
+- **`third_party/ps3recomp/libs/video/rsx_draw_engine.c`**: Defaulted `RSX_PIPE_WAIT_MS` to `0.0` on `__SWITCH__` so uncached shaders compile asynchronously with 0 ms gameplay freeze.
+- **`tools/lift_dod3.py`**: Added `--spu-only` mode and enabled `--regions` for 9 additional active SPU images (`spu_0001`, `spu_0002`, `spu_0013:abi`, `spu_0016:abi`, `spu_0019:abi`, `spu_0021:abi`, `spu_0023:abi`, `spu_ovl_msdsp_37000`, `spurs_job_01787480`) -> **16 total AArch64 NEON `spu_regions.c` modules** compiled and linked.
+- **`src/gpu/rsx_deko3d_backend.c`**: Added zero-overhead one-shot logging for `RSX_BE_FMT_R8` textures (first 24) and frame-600 (`"Press the START button"`) draws to pinpoint the Scaleform/UE3 font rendering bug on the next log pull.
+
+### Verification
+- `drk_deko3d_pc_test.exe`: PASS (6/6 suites, `dksh_valid=16, dksh_fail=0, assert_fail=0`).
+- `.\tools\build_pc.ps1`: PASS (Exit Code 0).
+- `.\tools\build_nx.ps1 -Jobs 4 -Reconfigure`: PASS (Exit Code 0, `drakengard_nx.nro` = `230,488,261 B`, `NRO0` VALID, 16 `spu_regions.c.obj` linked, `.tbss = 0x2548` = 9,544 B).

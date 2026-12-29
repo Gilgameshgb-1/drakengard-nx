@@ -198,13 +198,22 @@ def lift_spu(eboot: pathlib.Path, out_dir: pathlib.Path) -> None:
         "--extra-funcs", "spu_0000_at_01782D80=0x505C",
         "--extra-funcs", "spu_0020_at_018A7B80=0x31B8,0x31C8,0xDF90,0xED58",
         "--extra-funcs", "spu_0014_at_0182D180=0xBDC8,0xC240,0xE588,0x12AF8,0x12DBC",
+        "--regions", "spu_0000_at_01782D80",
+        "--regions", "spu_0001_at_0179A380",
+        "--regions", "spu_0002_at_017A3880",
+        "--regions", "spu_0013_at_01822700:abi",
         "--regions", "spu_0014_at_0182D180:abi",
         "--regions", "spu_0015_at_01842000:abi",
+        "--regions", "spu_0016_at_0185CA80:abi",
         "--regions", "spu_0017_at_01862C00:abi",
         "--regions", "spu_0018_at_0186C400:abi",
+        "--regions", "spu_0019_at_0188A080:abi",
         "--regions", "spu_0020_at_018A7B80:abi",
+        "--regions", "spu_0021_at_018C5380:abi",
         "--regions", "spu_0022_at_018E5200:abi",
-        "--regions", "spu_0000_at_01782D80",
+        "--regions", "spu_0023_at_018EA200:abi",
+        "--regions", "spu_ovl_msdsp_37000",
+        "--regions", "spurs_job_01787480",
         "--native-hook", "spu_ovl_msdsp_37000=0x39350:dod3_msdsp_biquad_a_hook",
         "--native-hook", "spu_ovl_msdsp_37000=0x39630:dod3_msdsp_biquad_b_hook",
         "--native-hook", "spu_ovl_msdsp_37000=0x37C38:dod3_msdsp_reverb_hook",
@@ -243,6 +252,7 @@ def main() -> None:
     ap.add_argument("eboot", nargs="?", type=pathlib.Path, help="Path to decrypted 1.01 EBOOT.elf (auto-searched in game_files/ if omitted)")
     ap.add_argument("--out", type=pathlib.Path, default=ROOT / "build" / "lifted", help="Output directory (must be under build/)")
     ap.add_argument("--skip-spu", action="store_true", help="Lift PPU + dod3-decomp hooks only (skip SPU images)")
+    ap.add_argument("--spu-only", action="store_true", help="Re-lift SPU images & regions only (skip PPU/decomp)")
     ap.add_argument("--allow-unverified", action="store_true", help="Bypass US 1.01 size/SHA-256 verification")
     args = ap.parse_args()
 
@@ -262,6 +272,10 @@ def main() -> None:
         )
 
     validate_eboot(eboot, args.allow_unverified)
+
+    if args.spu_only:
+        lift_spu(eboot, out_dir)
+        return
 
     if importlib.util.find_spec("capstone") is None:
         sys.exit("ERROR: Python package 'capstone' is missing. Install it with: python -m pip install capstone")

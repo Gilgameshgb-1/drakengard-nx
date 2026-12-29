@@ -185,6 +185,7 @@ typedef struct {
     int            last_vs_cb_valid;
     uint64_t       last_tex_hash;
     int            last_tex_valid;
+    uint32_t       last_tex0;
     uint32_t       draws_this_frame;
     uint32_t       presents;
 
@@ -905,6 +906,14 @@ static u32 de_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
     td.state = GPU_STATE_COPY_DEST;
     t->tex = gpu_texture_create(s_de.dev, &td);
     if (!GPU_VALID(t->tex)) { t->used = 0; return 0; }
+    if (fmt == RSX_BE_FMT_R8) {
+        static uint32_t s_r8_log = 0;
+        if (s_r8_log < 24u) {
+            s_r8_log++;
+            nx_log("[de-r8] tex=%u %ux%u mips=%u remap=0x%04X rsx=0x%02X swz=0x%08X\n",
+                   idx, w, h, t->mips, remap & 0xFFFFu, rsx_fmt & 0xFFu, t->swizzle);
+        }
+    }
     return idx;
 }
 
@@ -1557,6 +1566,7 @@ static void de_bind_textures(void* user, const u32* textures,
     gpu_cmd_bind_table(c, 3, gpu_table_ref(s_de.dev, s_de.samp_pool, sbase));
     s_de.last_tex_hash = h;
     s_de.last_tex_valid = 1;
+    s_de.last_tex0 = (mask & 1u) ? textures[0] : 0u;
 }
 
 static void de_bind_vertex_textures(void* user, const u32* textures,
@@ -1689,6 +1699,15 @@ static void de_draw(void* user, rsx_topology topology, const void* vertices,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
+    if (__builtin_expect(s_de.presents == 600u && s_de.draws_this_frame <= 40u, 0)) {
+        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
+                          ? &s_de.tex[s_de.last_tex0] : NULL;
+        nx_log("[de-f600] d%02u pipe=%u topo=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) vp=%.0f,%.0f,%.0f,%.0f sc=%d,%d,%d,%d\n",
+               s_de.draws_this_frame, s_de.cur_pipe, (unsigned)topology, vertex_count, index_count, stride,
+               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
+               s_de.cur_vp.x, s_de.cur_vp.y, s_de.cur_vp.width, s_de.cur_vp.height,
+               s_de.cur_sc.left, s_de.cur_sc.top, s_de.cur_sc.right, s_de.cur_sc.bottom);
+    }
 }
 
 static u32 de_buffer_wrap(void* user, void* data, u32 bytes)
@@ -1762,6 +1781,15 @@ static void de_draw_buffer(void* user, rsx_topology topology, u32 buffer,
         gpu_cmd_draw(c, vertex_count, 1, 0, 0);
     }
     s_de.draws_this_frame++;
+    if (__builtin_expect(s_de.presents == 600u && s_de.draws_this_frame <= 40u, 0)) {
+        const DeTex* t0 = (s_de.last_tex0 && s_de.last_tex0 < DE_MAX_TEX && s_de.tex[s_de.last_tex0].used)
+                          ? &s_de.tex[s_de.last_tex0] : NULL;
+        nx_log("[de-f600] d%02u pipe=%u topo=%u v=%u i=%u st=%u t0=%u(%ux%u fmt=%u swz=%08X) vp=%.0f,%.0f,%.0f,%.0f sc=%d,%d,%d,%d\n",
+               s_de.draws_this_frame, s_de.cur_pipe, (unsigned)topology, vertex_count, index_count, stride,
+               s_de.last_tex0, t0 ? t0->w : 0u, t0 ? t0->h : 0u, t0 ? (unsigned)t0->fmt : 0u, t0 ? t0->swizzle : 0u,
+               s_de.cur_vp.x, s_de.cur_vp.y, s_de.cur_vp.width, s_de.cur_vp.height,
+               s_de.cur_sc.left, s_de.cur_sc.top, s_de.cur_sc.right, s_de.cur_sc.bottom);
+    }
 }
 
 static void de_clear_color(void* user, u32 surface, const float rgba[4])

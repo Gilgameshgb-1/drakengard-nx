@@ -4223,6 +4223,10 @@ static double eng_pipe_wait_budgeted(eng_pipe_job* j)
         const char* e = getenv("RSX_PIPE_WAIT_MS");
 #ifdef __ANDROID__
         s_wait_budget = (e && *e) ? atof(e) : 80.0;
+#elif defined(__SWITCH__)
+        /* Switch uam compiles take 200-1000ms; blocking opaque draws freezes
+         * gameplay during attacks/VFX. Build asynchronously with 0ms wait. */
+        s_wait_budget = (e && *e) ? atof(e) : 0.0;
 #else
         s_wait_budget = (e && *e) ? atof(e) : 10000.0;
 #endif

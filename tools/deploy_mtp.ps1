@@ -152,9 +152,12 @@ if ($ShadersPak) {
 }
 if ($MovieFiles.Count -gt 0) {
     $moviesDir = $appDir + @('game', 'PS3_GAME', 'USRDIR', 'SQEX03GAME', 'MOVIES')
-    foreach ($mf in $MovieFiles) {
-        if ($mf) {
-            Push-MtpFile -LocalFile $mf -RemoteDir $moviesDir -Verify $false
+    foreach ($entry in $MovieFiles) {
+        foreach ($mf in ($entry -split ',')) {
+            $mf = $mf.Trim()
+            if ($mf) {
+                Push-MtpFile -LocalFile $mf -RemoteDir $moviesDir -Verify $false
+            }
         }
     }
 }
