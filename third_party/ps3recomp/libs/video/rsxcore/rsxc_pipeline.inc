@@ -566,7 +566,7 @@ static void fp_drop_alpha_test(char* hlsl)
 static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
                                 u32 depth, u64 stencil, u32 cube_mask, u32 d2c_mask,
-                                u32 uvclamp, u32 hdrv)
+                                u32 uvclamp, u32 hdrv, const D3D12DrawRecord* dr)
 {
     s_psj_last = -1;
     s_fp_vs4 = 0;
@@ -611,13 +611,15 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     }
 
     s_perf_pso_calls++;
+    FpUnitOps uops;
+    dr_fp_unit_ops(dr, fp_units_at(off), &uops);
     VPFPEntry key;
     memset(&key, 0, sizeof key);
     key.fp_addr = fp_addr; key.vs_idx = vs_idx; key.vs_hash = vs_hash;
     key.gen = s_d3d.vp_gen; key.blend = blend; key.nrt = nrt;
     key.rtfmt = (u32)rtfmt; key.exp32 = exp32; key.ucode_hash = uhash;
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.stencil = stencil; key.cube_mask = cube_mask;
-    key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv;
+    key.d2c_mask = d2c_mask; key.unit_ops = uops.hash; key.uvclamp = uvclamp != 0; key.hdrv = hdrv;
     key.pso = k_rc_no_pipe;
     const int no_alpha = (exp32 & FP_NO_ALPHA) != 0;
     exp32 &= ~FP_NO_ALPHA;
@@ -676,7 +678,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                     fp_addr, cube_mask, ns, 10); } } }
     static char hlsl[RSX_FP_HLSL_BUFFER_SIZE];
     gpu_shader gsb = {0};
-    gpu_shader pb = ps_known(vm_base + off, exp32, cube_mask, d2c_mask, no_alpha, uvclamp, hdrv, vs_idx, &vsb, &key);
+    gpu_shader pb = ps_known(vm_base + off, exp32, cube_mask, d2c_mask, uops.hash, no_alpha, uvclamp, hdrv, vs_idx, &vsb, &key);
     if (GPU_VALID(pb)) goto have_ps;   /* (rsxc_ps_memo.inc: without the text) */
     /* The third parameter is SET_SHADER_CONTROL. Only its 32_BITS_EXPORTS bit
      * matters to the decompiler, and the draw records it (exp32, also part of
@@ -691,7 +693,29 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * run while the title re-patched them per material (Demon's Souls's level
      * surfaces drew black or saturated). The cube mask goes to the decompiler
      * so cube units are declared and sampled as cubes. */
-    int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    const int sat_a = rc_fp_sat_alpha(vm_base + off, RSX_FP_MAX_BYTES);
+    if (uops.has_texel_ops || uops.shadow_mask || sat_a) {
+        static int s_ue3_log = 0;
+        if (s_ue3_log < 12) {
+            s_ue3_log++;
+            u32 gmask = 0, emask = 0;
+            for (u32 _u = 0; _u < RSX_FP_UNITS; _u++) {
+                if (uops.texel_ops[_u] & 0xFu)  gmask |= 1u << _u;
+                if (uops.texel_ops[_u] & 0xF0u) emask |= 1u << _u;
+            }
+            printf("[FP-UE3] fp=0x%08X gamma=0x%X expand=0x%X shadow=0x%X unnorm_sh=0x%X sat_a=%d\n",
+                   fp_addr, gmask, emask, uops.shadow_mask, uops.unnorm_mask, sat_a);
+        }
+    }
+    rsx_fp_set_texel_ops(uops.has_texel_ops ? uops.texel_ops : NULL);
+    rsx_fp_set_shadow_units(uops.shadow_mask, uops.shadow_mask ? uops.shadow_funcs : NULL);
+    rsx_fp_set_unnorm_units(uops.unnorm_mask, uops.unnorm_mask ? uops.unnorm_dim : NULL);
+    rsx_fp_set_saturate_alpha(sat_a);
+    int n = fp_build_hlsl(vm_base + off, exp32, cube_mask & 0xFFFFu, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    rsx_fp_set_texel_ops(NULL);
+    rsx_fp_set_shadow_units(0, NULL);
+    rsx_fp_set_unnorm_units(0, NULL);
+    rsx_fp_set_saturate_alpha(0);
     if (n <= 0) return vp_fp_insert(&key);
     if (no_alpha) fp_drop_alpha_test(hlsl);
     /* FP_LIST=1: every program the title actually compiles, with its size. A
@@ -868,7 +892,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                             : (k == 1 ? "clamp raised" : "clamps raised"));
     }
     pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
-    if (GPU_VALID(pb) && !GPU_VALID(gsb)) ps_learn(vm_base + off, exp32, cube_mask, d2c_mask, no_alpha, key.vs4 != 0, hdrv, hlsl);
+    if (GPU_VALID(pb) && !GPU_VALID(gsb)) ps_learn(vm_base + off, exp32, cube_mask, d2c_mask, uops.hash, no_alpha, key.vs4 != 0, hdrv, hlsl);
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));

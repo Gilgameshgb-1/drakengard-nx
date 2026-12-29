@@ -250,6 +250,119 @@ static u32 dr_cube_mask(const D3D12DrawRecord* dr)
     return en ? dr->tex_mask : dr->tex_mask & 0xFFFF0000u;
 }
 
+/* Per-draw UE3/RSX fragment-program unit state (dod3-recomp rsx_draw_engine.c):
+ *  - texel_ops: TEXTURE_ADDRESS gamma (bits 20-23, sRGB->linear) and
+ *    UNSIGNED_REMAP_BIASED (bits 12-15 == 1, signed normal-map expand).
+ *  - shadow_mask / shadow_funcs: depth-format units with zfunc 1..7 (PCF).
+ *  - unnorm_mask / unnorm_dim: unnormalised shadow units only (regular 2D
+ *    Sample() calls are already scaled by fp_bind_b1 via rsx_texscale[u]).
+ * All active units (intersected with the program's sampled units) are folded
+ * into a 64-bit hash for VPFPEntry and ps_known/ps_learn keying. */
+typedef struct {
+    u32 texel_ops[RSX_FP_UNITS];
+    u32 shadow_mask;
+    u8  shadow_funcs[RSX_FP_UNITS];
+    u32 unnorm_mask;
+    u32 unnorm_dim[RSX_FP_UNITS][3];
+    int has_texel_ops;
+    u64 hash;
+} FpUnitOps;
+
+static u32 rc_unit_texel_ops(const RcTexUnit* t)
+{
+    static int off = -1, no_gamma = -1;
+    if (off < 0) {
+        off = getenv("RSX_NO_TEXEL_OPS") ? 1 : 0;
+        no_gamma = getenv("RSX_NO_TEX_GAMMA") ? 1 : 0;
+    }
+    if (off || !t->set) return 0;
+    const u32 base = (u32)t->fmt & 0x9Fu; /* strip LN(0x20) / UN(0x40) */
+    int can_gamma = 0, can_expand = 0, wide = 0;
+    switch (base) {
+    case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
+    case 0x88: case 0x8B: case 0x8D: case 0x8E: case 0x8F: case 0x97: case 0x9D: case 0x9E:
+        can_gamma = can_expand = 1; break;
+    case 0x90: case 0x91: case 0x92: case 0x93: case 0x98:
+        can_expand = 1; break;
+    case 0x94: case 0x95:
+        can_expand = 1; wide = 1; break;
+    default: break;
+    }
+    const u32 gamma = can_gamma && !no_gamma ? (t->addr >> 20) & 0xFu : 0u;
+    u32 expand = 0;
+    if (can_expand && ((t->addr >> 12) & 0xFu) == 1u) {
+        const u32 r = t->ctrl1 & 0xFFFFu;
+        const u32 op_r = (r >> 10) & 3u, op_g = (r >> 12) & 3u,
+                  op_b = (r >> 14) & 3u, op_a = (r >> 8) & 3u;
+        expand = (op_r == 2u ? 1u : 0u) | (op_g == 2u ? 2u : 0u) |
+                 (op_b == 2u ? 4u : 0u) | (op_a == 2u ? 8u : 0u);
+        expand &= ~gamma;
+    }
+    if (!gamma && !expand) return 0;
+    return gamma | (expand << 4) | (wide ? 0x100u : 0u);
+}
+
+static void dr_fp_unit_ops(const D3D12DrawRecord* dr, u32 used_units, FpUnitOps* out)
+{
+    memset(out, 0, sizeof *out);
+    if (!dr || !used_units) return;
+    static int no_shadow = -1, no_unnorm = -1;
+    if (no_shadow < 0) no_shadow = getenv("RSX_NO_SHADOW_CMP") ? 1 : 0;
+    if (no_unnorm < 0) no_unnorm = getenv("RSX_NO_UNNORM") ? 1 : 0;
+    u64 h = 0;
+    for (u32 m = used_units & 0xFFFFu; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
+        const RcTexUnit* const t = &dr->tex[u];
+        if (!t->set) continue;
+        const u32 base = (u32)t->fmt & 0x9Fu;
+        if (!no_shadow && rsx_fmt_is_depth(base)) {
+            const u32 zf = (t->addr >> 28) & 0xFu;
+            if (zf >= 1u && zf <= 7u) {
+                out->shadow_mask |= 1u << u;
+                out->shadow_funcs[u] = (u8)zf;
+                if (!h) h = 14695981039346656037ull;
+                h = (h ^ ((u64)u << 16 | (u64)zf << 8 | 1u)) * 1099511628211ull;
+                if (!no_unnorm && (t->fmt & 0x40u) && !t->cube && t->w && t->h) {
+                    out->unnorm_mask |= 1u << u;
+                    out->unnorm_dim[u][0] = t->w;
+                    out->unnorm_dim[u][1] = t->h;
+                    h = (h ^ ((u64)t->w << 16 | (u64)t->h)) * 1099511628211ull;
+                }
+                continue; /* shadow compare units do not run texel_ops */
+            }
+        }
+        const u32 ops = rc_unit_texel_ops(t);
+        if (ops) {
+            out->texel_ops[u] = ops;
+            out->has_texel_ops = 1;
+            if (!h) h = 14695981039346656037ull;
+            h = (h ^ ((u64)u << 16 | (u64)ops | 0x80000000ull)) * 1099511628211ull;
+        }
+    }
+    if (h) { h ^= h >> 29; out->hash = h ? h : 1ull; }
+}
+
+static int rc_fp_sat_alpha(const u8* fp_uc, u32 fp_size)
+{
+    static u64 ids[16];
+    static int n = -1;
+    if (n < 0) {
+        n = 0;
+        const char* e = getenv("RSX_FP_SAT_ALPHA");
+        while (e && *e && n < 16) {
+            char* end;
+            const u64 v = strtoull(e, &end, 16);
+            if (end == e) break;
+            ids[n++] = v;
+            e = (*end == ',') ? end + 1 : end;
+        }
+    }
+    if (!n || !fp_uc) return 0;
+    const u64 id = rsx_fp_structural_hash(fp_uc, fp_size, 1469598103934665603ull);
+    for (int i = 0; i < n; i++) if (ids[i] == id) return 1;
+    return 0;
+}
+
 /* The guest-FP PSO cache is looked up for every draw, and holds thousands of
  * keys once a level has been played: a scan of the whole array per draw was a
  * measurable part of the render thread's frame at 6k draws. Bucketed by
@@ -293,6 +406,7 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->cull == k->cull && q->depth == k->depth &&
             q->stencil == k->stencil &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
+            q->unit_ops == k->unit_ops &&
             q->uvclamp == k->uvclamp && q->hdrv == k->hdrv)
             return q;
     }

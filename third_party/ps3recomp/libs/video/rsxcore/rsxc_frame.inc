@@ -490,7 +490,7 @@ static void rf_vp_pass(RfJob* const j)
                                           dr_fp_flags(dr), dr->cmask, dr->cull, dr->depth,
                                           dr->stencil_key,
                                           dr_cube_mask(dr), dr->d2c_mask,
-                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr);
                         if (dpso.v && look.v != dpso.v) {
                             static int n = 0;
                             if (n < 8) {
@@ -1497,7 +1497,7 @@ static void rf_pso_retry(RfJob* const j)
                                 dr_fp_flags(dr), dr->cmask, dr->cull, dr->depth,
                                 dr->stencil_key,
                                 dr_cube_mask(dr), dr->d2c_mask,
-                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr);
         dr->pso_serial = s_rf_serial;
     }
 }
@@ -2238,7 +2238,7 @@ rtt_dump_done:;
                                                : GPU_FORMAT_R8G8B8A8_UNORM,
                                     dr_fp_flags(dr), dr->cmask, dr->cull, dr->depth,
                                     dr->stencil_key,
-                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr));
+                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr);
             dr->pso_serial = s_rf_serial;
             /* Step V5: a clamp draw in the vertex-shader form gets its table
              * of corners; with no room it is drawn without the clamp. */
@@ -2249,7 +2249,7 @@ rtt_dump_done:;
                                                         : GPU_FORMAT_R8G8B8A8_UNORM,
                                              dr_fp_flags(dr), dr->cmask, dr->cull, dr->depth,
                                              dr->stencil_key,
-                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr));
+                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr), dr);
             }
             if (s_psj_last >= 0) {   /* filled in by psj_finish */
                 s_psj_fix[s_psj_fix_n].draw = _d;

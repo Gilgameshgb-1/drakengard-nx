@@ -425,3 +425,20 @@
   - Initial 20-shader gate: **20/20 (100.0%) SHA-256 byte-for-byte identical** to Switch-compiled `.dksh` blobs.
   - Full `--rebuild-all-ps` across pulled `shaders.pak` (`4,725` records, `890 .ps`): **586/586 existing Switch `.dksh` matched byte-for-byte**, **304** stale/missing `.ps` compiled with **0 failures in 16.2 s** (`11.97 MiB`).
 - **Armed Step 3 diagnostic pass** (`DESNX_DK_CENSUS=1`, `DESNX_DK_RT_DUMP=1` in `settings.txt`) to pinpoint exact RT/view formats and the blue-void / black-soldier / missing-font pass on the next Switch run.
+
+---
+
+## Session 31 — Step 3 Root Cause Fixed: Wire UE3 `rsx_fp_set_*` Hooks into `rsxcore`
+
+- **Root Cause Found**: Audited `third_party/ps3recomp/libs/video/rsxcore/` vs `refs/dod3-recomp/ps3recomp/libs/video/rsx_draw_engine.c` + `third_party/ps3recomp/libs/video/rsx_fp_decompiler.c`. Although M3 upgraded `rsx_fp_decompiler.c` to `dod3-recomp`'s UE3 decompiler, `rsxcore` **never called** any of its 4 per-draw hooks:
+  1. `rsx_fp_set_texel_ops()` (sRGB-to-linear gamma + `UNSIGNED_REMAP_BIASED` normal-map `[-1, +1]` expansion)
+  2. `rsx_fp_set_shadow_units()` (24-bit quantized 2×2 PCF depth-compare `rsx_shadow%u` — `rsxcore` was still packing shadow bits into `cube_mask >> 16`, which the upgraded decompiler ignores!)
+  3. `rsx_fp_set_unnorm_units()` (for unnormalized shadow units; regular 2D `.Sample()` units stay scaled by `fp_bind_b1`'s `rsx_texscale[u].xy` without double-scaling)
+  4. `rsx_fp_set_saturate_alpha()` (`RSX_FP_SAT_ALPHA=1a9b74dc1afc2a84` clamp)
+- **Changes**:
+  - `rsxc_state.inc`, `rsxc_fp.inc`, `rsxc_pipeline.inc`, `rsxc_ps_memo.inc`, `rsxc_frame.inc`: Added `FpUnitOps`, `rc_unit_texel_ops()`, `dr_fp_unit_ops()`, `rc_fp_sat_alpha()`, keyed `VPFPEntry::unit_ops` and `ps_memo_id()` on `uops.hash` (zero collision with pre-fix cached shaders), and wired all 4 `rsx_fp_set_*` calls + resets around `fp_build_hlsl()`.
+  - Verified synthetic `rsx_shadow0` (`GetDimensions` + `Load`) + `rsx_texop1` (sRGB + expand) HLSL compiles cleanly through `drk_shader_pipe_host.exe --dksh` (`EXIT=0`, `1,792 B`).
+- **Build Verification**:
+  - `.\tools\build_pc.ps1`: **Exit 0** (`5.97s`, `simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`28.43s`, `drakengard_nx.nro` = `225,069,253 B`, `NRO0` VALID).
+  - Deployed new `.nro` + `settings.txt` (`TEX_BINDDBG=0`) via USB MTP for Switch verification.
