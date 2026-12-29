@@ -459,3 +459,18 @@
 - **Build Verification**:
   - `.\tools\build_pc.ps1`: **Exit 0** (`9.20s`, `simd_parity=x86_fma PASS`).
   - `.\tools\build_nx.ps1 -Jobs 4`: **Exit 0** (`13.22s`, `drakengard_nx.nro` = `225,073,349 B`, `NRO0` VALID).
+
+---
+
+## Session 33 — Step 4: AArch64 NEON Whole-Function SPU Regions (`SPU_REGIONS_NEON`)
+
+- **Root Cause of `spu task 89–92%` CPU Burn**:
+  - Our lifted `build/lifted/spu/` never generated `spu_regions.c` for `spu_0000_at_01782D80` (MultiStream sound mixer) or the 6 hot PhysX SPU tasks (`spu_0014`, `spu_0015`, `spu_0017`, `spu_0018`, `spu_0020`, `spu_0022`), leaving all 343 hot SPU functions running 2–5× slower via instruction-by-instruction lifted `spu_recomp.c`.
+- **Changes**:
+  - Generated `spu_regions.c` for all 7 hot SPU images (`343` total whole-function SPU regions: `88` in `spu_0000` + `255` in PhysX) via `build_spu_workloads.py --regions`.
+  - Updated `CMakeLists.txt` to compile `${DRK_LIFTED_DIR}/spu/*/spu_regions.c` with `-O2 -frounding-math -ffp-contract=off` and `-DSPU_REGIONS_NEON`, plus `-frounding-math` on `src/game/apu/msdsp_hooks.c`.
+  - Updated `tools/lift_dod3.py` to include all 7 `--regions` flags automatically.
+  - Also fixed `src/gpu/dk_store.c` Switch FAT32 dual-handle write bug (`r+b`), added fast `shaders.idx` sidecar (`~20 ms` boot vs `9.2 s`), and set default `DESNX_DK_ASYNC_THREADS=1` (`57676c3`).
+- **Build Verification**:
+  - `.\tools\build_pc.ps1`: **Exit 0** (`5.75s`, `simd_parity=x86_fma PASS`).
+  - `.\tools\build_nx.ps1 -Jobs 4 -Reconfigure`: **Exit 0** (`drakengard_nx.nro` = `228,325,573 B`, `NRO0` VALID; all 7 `spu_regions.c.obj` compiled and linked).

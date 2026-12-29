@@ -276,7 +276,10 @@ src/game/archive_native.cpp
         file(GLOB DRK_SPU_LIFTED_SOURCES CONFIGURE_DEPENDS
             "${DRK_LIFTED_DIR}/spu/*/spu_recomp.c"
         )
-        list(APPEND DRK_GAME_SOURCES ${DRK_SPU_LIFTED_SOURCES}
+        file(GLOB DRK_SPU_REGIONS_SOURCES CONFIGURE_DEPENDS
+            "${DRK_LIFTED_DIR}/spu/*/spu_regions.c"
+        )
+        list(APPEND DRK_GAME_SOURCES ${DRK_SPU_LIFTED_SOURCES} ${DRK_SPU_REGIONS_SOURCES}
             "${DRK_LIFTED_DIR}/spu/spu_workloads.c"
             "${DRK_LIFTED_DIR}/spu/spu_overlays.c")
     endif()
@@ -320,7 +323,14 @@ src/game/archive_native.cpp
         set_source_files_properties(${DRK_LIFTED_SOURCES} PROPERTIES
             COMPILE_OPTIONS "-w;-g0;-ffp-contract=off;-fno-math-errno"
         )
+        if(DRK_SPU_REGIONS_SOURCES)
+            set_source_files_properties(${DRK_SPU_REGIONS_SOURCES} PROPERTIES
+                COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off;-w;-g0"
+                COMPILE_DEFINITIONS "SPU_REGIONS_NEON"
+            )
+        endif()
     endif()
+    set_property(SOURCE src/game/apu/msdsp_hooks.c APPEND PROPERTY COMPILE_OPTIONS "-frounding-math")
 
     # -------------------------------------------------------------------------
     # 6. Switch HOS & Platform Layer (src/hos + src/platform)
