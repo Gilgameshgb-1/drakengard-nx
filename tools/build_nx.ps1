@@ -13,7 +13,8 @@ param(
     [string]$DevkitPro = '',
     [switch]$Clean,
     [switch]$Reconfigure,
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    [string]$Order = ''   # a linker script of tools/order_functions.py (DRK_ORDER); empty: libnx's own
 )
 
 $ErrorActionPreference = 'Continue'
@@ -103,7 +104,8 @@ $cfgArgs = @(
     "-DCMAKE_BUILD_TYPE=$Config",
     "-DCMAKE_TOOLCHAIN_FILE=$root\cmake\switch-devkitA64.cmake",
     "-DDEVKITPRO=$dkpCmake",
-    "-DCMAKE_MAKE_PROGRAM=$($ninjaCmd.Source)"
+    "-DCMAKE_MAKE_PROGRAM=$($ninjaCmd.Source)",
+    "-DDRK_ORDER=$Order"
 )
 if ($Reconfigure) { $cfgArgs += '--fresh' }
 

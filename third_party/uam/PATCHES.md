@@ -76,6 +76,10 @@ Every change to upstream files is marked `SwitchWakerHD patch N`.
     In the game its malloc, calloc, realloc and free are renamed too (`uam_rename.cmake`), to an allocator with a
     cache for each thread (`src/gpu/nx_thread_alloc.cpp`): newlib's has one lock, and with it three threads at 97 % of
     the CPU compiled no faster than one.
+11. **Loops of a pixel program stay loops** (Drakengard NX, 2026-12-30; `source/glsl_frontend.cpp`): Mesa unrolls a loop of
+    up to 64 passes in a fragment program, 16384 as before elsewhere. 15 of the title's have loops of 128 or 255 passes, most in
+    another: unrolled they came to 95 KB to 4 MB of code, up to minutes and several GB of memory a compile; as loops, 1.5-4 KB. The
+    others are byte-identical (1,600 of 13,888 compared).
 
 Check: `uam_dksh_test` (`-DWWHD_UAM_TEST=ON`) compiles a directory of GLSL files in one process and
 compares the DKSH bytes with reference files written by the `uam` tool (target `uam_tool`), one

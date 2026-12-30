@@ -57,6 +57,9 @@
 #define MAX_HEAPS      512u
 #define MAX_TPOOLS     32u
 #define MAX_SLOTS      16u
+#define TS_GAP_SLOTS   2u          /* recorders whose parts' times are kept apart, */
+#define TS_GAPS        48u         /* this many each, after the recorders' own times in ts_mem */
+#define TS_GAP_AT(slot, i) (MAX_SLOTS * 32u + ((slot) * TS_GAPS + (i)) * 32u)
 #define MAX_IMAGES     4u
 #define FENCES         256u
 #define IMAGE_DESCS    (1u << 20)  /* the device's image descriptors, 32 MB. The core's SRV pool asks for
@@ -269,6 +272,8 @@ struct gpu_cmd {
     uint32_t      probe_stride;
     DkViewport    probe_vp;
     uint32_t      drawn;           /* targets written since the last barrier (pass_barrier) */
+    uint32_t      tile;            /* the tiled cache as recorded: width << 16 | height, 0 off, ~0 not said yet (tile_apply) */
+    uint32_t      zcull_tex;       /* the depth target the GPU's Zcull memory is about, 0 none */
 };
 
 typedef struct DkDev {
@@ -328,6 +333,7 @@ typedef struct DkDev {
     DkGpuAddr  ts_gpu;
     uint64_t   gpu_ns_sum, gpu_ns_n;
     uint8_t    ts_live[MAX_SLOTS];
+    uint8_t    ts_gaps[TS_GAP_SLOTS];   /* the waits between a recording's parts (dk_cmd_split) */
 } DkDev;
 
 #define DD(d) ((DkDev*)(d))
@@ -530,8 +536,11 @@ static Fmt fmt_of(gpu_format f, uint32_t use)
     case 60: case 61: case 65: r.dk = DkImageFormat_R8_Unorm; r.bpb = 1; break;
     case 62: r.dk = DkImageFormat_R8_Uint; r.bpb = 1; break;
     case 70: case 71: r.dk = DkImageFormat_RGBA_BC1; r.bpb = 8; r.block = 1; break;
+    case 72: r.dk = DkImageFormat_RGBA_BC1_sRGB; r.bpb = 8; r.block = 1; break;
     case 73: case 74: r.dk = DkImageFormat_RGBA_BC2; r.bpb = 16; r.block = 1; break;
+    case 75: r.dk = DkImageFormat_RGBA_BC2_sRGB; r.bpb = 16; r.block = 1; break;
     case 76: case 77: r.dk = DkImageFormat_RGBA_BC3; r.bpb = 16; r.block = 1; break;
+    case 78: r.dk = DkImageFormat_RGBA_BC3_sRGB; r.bpb = 16; r.block = 1; break;
     case 85: r.dk = DkImageFormat_RGB565_Unorm; r.bpb = 2; break;
     case 86: r.dk = DkImageFormat_BGR5A1_Unorm; r.bpb = 2; break;
     case 87: r.dk = DkImageFormat_BGRA8_Unorm; break;
@@ -929,6 +938,15 @@ static void layout_maker(DkDev* dd, const gpu_texture_desc* desc, const Fmt* f, 
     if (desc->use & (GPU_USE_RT | GPU_USE_DS))
         m->flags |= DkImageFlags_UsageRender | (compress ? DkImageFlags_HwCompression : 0);
     if (!f->block && !f->depth) m->flags |= DkImageFlags_Usage2DEngine;
+    /* deko3D picks the tile height from 1.5x the rows, which for 6 to 8 rows (a BC texture 21 to 32
+     * high: the text strips) is two GOBs. It then sizes the storage for one, and copies into it with
+     * two: every other GOB goes unwritten and the right half lands past the end, in the next texture.
+     * One GOB holds these images, so ask for that. */
+    const uint32_t rows = (m->dimensions[1] * (samples >= 4 ? 2u : 1u) + (f->block ? 3u : 0u)) / (f->block ? 4u : 1u);
+    if (rows <= 8) {
+        m->flags |= DkImageFlags_CustomTileSize;
+        m->tileSize = DkTileSize_OneGob;
+    }
 }
 
 static gpu_heap dk_heap_create(gpu_device* d, const gpu_heap_desc* desc)
@@ -1249,6 +1267,10 @@ static void sampler_desc(DkDev* dd, const gpu_sampler_desc* s, DkSamplerDescript
     k.lodClampMin = s->min_lod;
     k.lodClampMax = s->max_lod > 1000.0f ? 1000.0f : s->max_lod;
     k.maxAnisotropy = aniso ? (float)(s->max_aniso ? s->max_aniso : 1) : 1.0f;
+    /* DRK_MIPS (rsx_deko3d_backend.c), carried where a sampler without anisotropy has no use for the number. */
+    const uint32_t mips = !aniso && s->max_aniso > 2 && k.mipFilter == DkMipFilter_Linear ? s->max_aniso - 2 : 0;
+    if (mips == 1) k.mipFilter = DkMipFilter_Nearest;
+    else if (mips) k.lodSnap = (float)mips / 100.0f;
     if (((f >> 7) & 3) == GPU_REDUCE_COMPARE) {
         k.compareEnable = true;
         k.compareOp = (DkCompareOp)s->compare;   /* (the same numbers) */
@@ -1957,6 +1979,13 @@ static void prof_end(gpu_cmd* c)
     if (s_gp_on > 0) prof_other(c, PROF_END, NULL);
 }
 
+/* DESNX_GPU_PROFILE while the title runs (a DRK_PERF_AB phase). */
+void nx_gpu_profile_set(const char* level)
+{
+    setenv("DESNX_GPU_PROFILE", level, 1);
+    s_gp_on = -1;   /* (read again as the next recording begins) */
+}
+
 /* The slot's last recording is done: its times, then a new one. */
 static void prof_begin(gpu_cmd* c)
 {
@@ -1964,7 +1993,7 @@ static void prof_begin(gpu_cmd* c)
     if (s_gp_on < 0) {
         const char* e = getenv("DESNX_GPU_PROFILE");
         s_gp_on = e ? atoi(e) : 0;
-        if (s_gp_on > 0) {
+        if (s_gp_on > 0 && !s_gp_mem) {
             s_gp_mem = block(dd, MAX_SLOTS * PROF_MARKS * 16 * 2, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
             if (!s_gp_mem) { s_gp_on = 0; return; }
             s_gp_cpu = dkMemBlockGetCpuAddr(s_gp_mem);
@@ -2047,6 +2076,8 @@ static gpu_cmd* dk_cmd_begin(gpu_device* d, uint32_t slot)
     add_mem(c, c->cb, CMD_MEM);
     c->open = 1;
     c->layout = c->pipeline = 0;
+    c->tile = ~0u;
+    c->zcull_tex = 0;
     memset(c->table, 0, sizeof c->table);
     c->tex_dirty = 0;
     c->prim = DkPrimitive_Triangles;
@@ -2066,7 +2097,12 @@ static gpu_cmd* dk_cmd_begin(gpu_device* d, uint32_t slot)
     c->barrier = 0;
     if (dd->ts_mem) {   /* RSX_GPU_TIMES: the last recording of this slot is done (the core waited for it) */
         if (dd->ts_live[slot]) {
-            const uint64_t t0 = dd->ts_cpu[slot * 4 + 1], t1 = dd->ts_cpu[slot * 4 + 3];
+            uint64_t t0 = dd->ts_cpu[slot * 4 + 1];
+            const uint64_t t1 = dd->ts_cpu[slot * 4 + 3];
+            for (uint32_t i = 0; slot < TS_GAP_SLOTS && i < dd->ts_gaps[slot]; i++) {   /* (less the time between its parts) */
+                const volatile uint64_t* g = dd->ts_cpu + TS_GAP_AT(slot, i) / 8;
+                if (g[3] > g[1]) t0 += g[3] - g[1];
+            }
             if (t1 > t0) {
                 dd->gpu_ns_sum += dkTimestampToNs(t1 - t0);
                 dd->gpu_ns_n++;
@@ -2080,6 +2116,7 @@ static gpu_cmd* dk_cmd_begin(gpu_device* d, uint32_t slot)
         }
         dkCmdBufReportCounter(c->cb, DkCounter_TimestampPipelineTop, dd->ts_gpu + (DkGpuAddr)slot * 32);
         dd->ts_live[slot] = 1;
+        if (slot < TS_GAP_SLOTS) dd->ts_gaps[slot] = 0;
     }
     prof_begin(c);
     trace(c, "cmd_begin: slot %u", slot);
@@ -2118,10 +2155,43 @@ static gpu_fence dk_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, cons
     return 0;
 }
 
+static void bind_pass(gpu_cmd* c);
 static int dk_cmd_split(gpu_device* d, gpu_cmd* c, const gpu_submit_desc* how)
 {
-    (void)d; (void)c; (void)how;
-    return 1;   /* (not split: it goes on as one) */
+    /* What is recorded so far goes to the GPU now, and the recording goes on: the GPU keeps its state between lists.
+     * Only the new targets' clears can come in between (send_inits), and they set the targets and the scissor. */
+    DkDev* dd = DD(d);
+    (void)how;
+    if (!c || !c->open || dd->init_pending) return 1;   /* (those clears go before what uses them: not split) */
+    const int t = dd->ts_mem && c->slot < TS_GAP_SLOTS && dd->ts_gaps[c->slot] < TS_GAPS;
+    const DkGpuAddr gap = t ? dd->ts_gpu + TS_GAP_AT(c->slot, dd->ts_gaps[c->slot]) : 0;
+    if (t) dkCmdBufReportCounter(c->cb, DkCounter_Timestamp, gap);
+    dkQueueSubmitCommands(dd->queue, dkCmdBufFinishList(c->cb));
+    dkQueueFlush(dd->queue);
+    __atomic_fetch_add(&s_flushes, 1, __ATOMIC_RELAXED);
+    if (t) {
+        dkCmdBufReportCounter(c->cb, DkCounter_TimestampPipelineTop, gap + 16);
+        dd->ts_gaps[c->slot]++;
+    }
+    /* what the CPU writes from here on (descriptors, constants, vertices): as at a recording's start */
+    dkCmdBufBarrier(c->cb, DkBarrier_None,
+                    DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors |
+                        DkInvalidateFlags_L2Cache);
+    if (c->nrt || c->has_ds) bind_pass(c);
+    if (c->scissor.width && c->scissor.height) dkCmdBufSetScissors(c->cb, 0, &c->scissor, 1);
+    return 1;
+}
+
+/* A pipeline's pixel program, as the GPU's profile names it (fs). */
+uint32_t gpu_dk_pipeline_fs(gpu_device* d, gpu_pipeline h)
+{
+    DkDev* dd = DD(d);
+    const Pipe* p = h.v && h.v <= dd->npipe ? &dd->pipe[h.v - 1] : NULL;
+    for (uint32_t i = 0; p && i < p->nshaders; i++) {
+        const Shd* s = (const Shd*)((const char*)p->shaders[i] - offsetof(Shd, shader));
+        if (s->stage == GPU_STAGE_PS) return s->hash;
+    }
+    return 0;
 }
 
 /* RSX_GPU_TIMES (gpu.h): the GPU's time in the recordings read back so far, from each one's
@@ -2623,10 +2693,31 @@ void gpu_dk_report(gpu_device* d, uint32_t presents)
            (unsigned long long)dd->signalled, dd->targets_made);
 }
 
+/* A barrier's order (c->barrier, over the caches it invalidates): BAR_FULL waits for everything before it and stops the
+ * command processor's reading ahead, which copies need. BAR_LIGHT, for a target that draws read next, orders the
+ * fragments only. DRK_LIGHT_BARRIERS=1; all are full without it. */
+#define BAR_FULL  0x80000000u
+#define BAR_LIGHT 0x40000000u
+static int s_light = -1;
+static uint32_t s_bar_n[2];   /* recorded: full, light */
+void nx_gpu_light_barriers_set(int on) { s_light = on; }
+void nx_gpu_barrier_counts(uint32_t n[2])
+{
+    n[0] = __atomic_exchange_n(&s_bar_n[0], 0, __ATOMIC_RELAXED);
+    n[1] = __atomic_exchange_n(&s_bar_n[1], 0, __ATOMIC_RELAXED);
+}
+static uint32_t bar_light(void)
+{
+    if (s_light < 0) { const char* e = getenv("DRK_LIGHT_BARRIERS"); s_light = e && *e == '1'; }
+    return s_light ? BAR_LIGHT : BAR_FULL;
+}
+
 static void flush_barrier(gpu_cmd* c)
 {
     if (c->barrier) {
-        dkCmdBufBarrier(c->cb, DkBarrier_Full, c->barrier & ~0x80000000u);
+        const int full = (c->barrier & BAR_FULL) != 0;
+        dkCmdBufBarrier(c->cb, full ? DkBarrier_Full : DkBarrier_Fragments, c->barrier & ~(BAR_FULL | BAR_LIGHT));
+        __atomic_fetch_add(&s_bar_n[!full], 1, __ATOMIC_RELAXED);
         c->barrier = 0;
     }
     DkDev* dd = DD(c->head.dev);
@@ -2849,15 +2940,75 @@ static void trace(gpu_cmd* c, const char* fmt, ...)
  * copy or a resolve. D3D12 lets the core leave some out (a texture rendered to, then read, with
  * implicit state changes); on deko3D a read before the GPU has written its tiles out shows the
  * old contents in squares and stripes. DESNX_DK_PASS_BARRIER=0 leaves it to the core's own. */
-static void pass_barrier(gpu_cmd* c)
+static void pass_barrier(gpu_cmd* c, uint32_t order)
 {
     static int on = -1;
     if (on < 0) {
         const char* e = getenv("DESNX_DK_PASS_BARRIER");
         on = !(e && *e == '0');
     }
-    if (on && c->drawn) c->barrier |= 0x80000000u | DkInvalidateFlags_Image;
+    if (on && c->drawn) c->barrier |= order | DkInvalidateFlags_Image;
     c->drawn = 0;
+}
+
+/* The GPU's tiled cache: it gathers a pass's triangles and draws them a tile of the target at a time, so the target's
+ * pixels stay in its L2 instead of going to memory and back for each layer drawn over them. deko3D leaves it off.
+ * DRK_TILED=<width>x<height> turns it on (powers of two from 16; "auto": by what a pixel of the pass's targets takes, so that
+ * a tile fits the 256 KB of L2). It changes nothing in what is drawn. */
+static int s_tile_w, s_tile_h = -1;   /* (-1: not read yet; w -1: auto) */
+void nx_gpu_tiled_set(const char* e)
+{
+    int w = 0, h = 0;
+    if (e && !strcmp(e, "auto")) w = -1;
+    else if (e && sscanf(e, "%dx%d", &w, &h) != 2) w = h = 0;
+    if (w > 0 && (w < 16 || h < 16 || w > 1024 || h > 1024 || (w & (w - 1)) || (h & (h - 1)))) w = h = 0;
+    s_tile_w = w;
+    s_tile_h = h;
+}
+static uint32_t view_bytes(DkDev* dd, gpu_view h)
+{
+    const View* v = view_of(dd, h);
+    switch (v ? dd->tex[v->tex].format : GPU_FORMAT_UNKNOWN) {
+    case GPU_FORMAT_UNKNOWN: return 0;
+    case GPU_FORMAT_R32G32B32A32_FLOAT: return 16;
+    case GPU_FORMAT_R16G16B16A16_FLOAT: return 8;
+    default: return 4;
+    }
+}
+static void tile_apply(gpu_cmd* c)
+{
+    if (s_tile_h < 0) nx_gpu_tiled_set(getenv("DRK_TILED"));
+    uint32_t w = (uint32_t)s_tile_w, h = (uint32_t)s_tile_h;
+    if (s_tile_w < 0) {
+        DkDev* dd = DD(c->head.dev);
+        uint32_t bytes = view_bytes(dd, c->pass.ds);
+        for (uint32_t i = 0; i < c->pass.nrt && i < 4; i++) bytes += view_bytes(dd, c->pass.rt[i]);
+        w = bytes <= 6 ? 256 : 128;
+        h = bytes <= 12 ? 128 : 64;
+        if (bytes > 24) w = 64;
+    }
+    const uint32_t want = w << 16 | h;
+    if (c->tile == want) return;
+    if (want) {
+        dkCmdBufSetTileSize(c->cb, w, h);
+        dkCmdBufTiledCacheOp(c->cb, DkTiledCacheOp_Enable);
+    } else {
+        dkCmdBufTiledCacheOp(c->cb, DkTiledCacheOp_Flush);
+        dkCmdBufTiledCacheOp(c->cb, DkTiledCacheOp_Disable);
+    }
+    c->tile = want;
+}
+
+/* DRK_ZCULL_KEEP=1: the GPU's coarse depth (Zcull), which spares hidden pixels' shading, outlives a copy or a read of
+ * the depth target: neither changes the depth. Forgotten each time without it. */
+static int s_zkeep = -1;
+void nx_gpu_zcull_keep_set(int on) { s_zkeep = on; }
+static int zcull_keep(const gpu_cmd* c, gpu_texture t, gpu_state before, gpu_state after)
+{
+    if (s_zkeep < 0) { const char* e = getenv("DRK_ZCULL_KEEP"); s_zkeep = e && *e == '1'; }
+    return s_zkeep && (after == GPU_STATE_DEPTH_WRITE || after == GPU_STATE_DEPTH_READ) && t.id && t.id == c->zcull_tex &&
+           before && !(before & ~(GPU_STATE_COPY_SOURCE | GPU_STATE_PIXEL_SHADER_RESOURCE |
+                                  GPU_STATE_NON_PIXEL_SHADER_RESOURCE | GPU_STATE_DEPTH_READ | GPU_STATE_DEPTH_WRITE));
 }
 
 static void bind_pass(gpu_cmd* c)
@@ -2871,7 +3022,7 @@ void gpu_dk_cmd_pass_begin(gpu_cmd* c, const gpu_pass* pass)
 {
     BE_SCOPE();
     DkDev* dd = DD(c->head.dev);
-    if (memcmp(&c->pass, pass, sizeof *pass)) pass_barrier(c);
+    if (memcmp(&c->pass, pass, sizeof *pass)) pass_barrier(c, bar_light());
     c->pass = *pass;
     c->nrt = 0;
     for (uint32_t i = 0; i < pass->nrt && i < 4; i++) {
@@ -2880,9 +3031,13 @@ void gpu_dk_cmd_pass_begin(gpu_cmd* c, const gpu_pass* pass)
     }
     const View* ds = view_of(dd, pass->ds);
     c->has_ds = ds != NULL;
-    if (ds) c->ds = ds->view;
+    if (ds) {
+        c->ds = ds->view;
+        c->zcull_tex = ds->desc.texture.id;
+    }
     flush_barrier(c);
     bind_pass(c);
+    tile_apply(c);
     trace(c, "pass_begin: %u targets%s", c->nrt, c->has_ds ? " and depth" : "");
 }
 
@@ -3742,7 +3897,7 @@ void gpu_dk_cmd_draw_indexed(gpu_cmd* c, uint32_t indices, uint32_t instances, u
 /* Barriers: gathered, and made coarse (deko3D has no per-resource ones). */
 static uint32_t state_flags(gpu_state after)
 {
-    uint32_t f = 0x80000000u;   /* (a barrier, with no cache to invalidate) */
+    uint32_t f = 0;
     if (after & (GPU_STATE_PIXEL_SHADER_RESOURCE | GPU_STATE_NON_PIXEL_SHADER_RESOURCE | GPU_STATE_COPY_SOURCE))
         f |= DkInvalidateFlags_Image;
     if (after & (GPU_STATE_VERTEX_AND_CONSTANT_BUFFER | GPU_STATE_INDEX_BUFFER)) f |= DkInvalidateFlags_Shader;
@@ -3754,15 +3909,16 @@ static uint32_t state_flags(gpu_state after)
 void gpu_dk_cmd_barrier(gpu_cmd* c, gpu_texture texture, gpu_state before, gpu_state after)
 {
     BE_SCOPE();
-    (void)texture; (void)before;
-    c->barrier |= state_flags(after);
+    const uint32_t draws = GPU_STATE_RENDER_TARGET | GPU_STATE_DEPTH_WRITE | GPU_STATE_DEPTH_READ | GPU_STATE_PIXEL_SHADER_RESOURCE;
+    c->barrier |= (before && after && !((before | after) & ~draws) ? bar_light() : BAR_FULL) |
+                  (state_flags(after) & (zcull_keep(c, texture, before, after) ? ~(uint32_t)DkInvalidateFlags_Zcull : ~0u));
 }
 
 void gpu_dk_cmd_barrier_n(gpu_cmd* c, uint32_t n, const gpu_barrier* list)
 {
     BE_SCOPE();
     for (uint32_t i = 0; i < n; i++)
-        c->barrier |= list[i].type == GPU_BARRIER_ALIASING ? 0x80000000u : state_flags(list[i].after);
+        c->barrier |= BAR_FULL | (list[i].type == GPU_BARRIER_ALIASING ? 0 : state_flags(list[i].after));
 }
 
 /* A subresource's view for a copy: its mip, the whole of its layers (a rect's z picks one). */
@@ -3808,7 +3964,7 @@ void gpu_dk_cmd_copy_texture(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, uint
         sr.height = box->bottom - box->top;
     }
     const DkImageRect dr = {x, y, dl + z, sr.width, sr.height, 1};
-    pass_barrier(c);
+    pass_barrier(c, BAR_FULL);
     flush_barrier(c);
     dkCmdBufCopyImage(c->cb, &sv, &sr, &dv, &dr, 0);
     c->drawn = 1;
@@ -3857,7 +4013,7 @@ void gpu_dk_cmd_copy_buf_to_tex(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, u
     const uint32_t rows = t->block ? (from->height + 3) / 4 : from->height;
     const DkCopyBuf cb = {b->gpu + from->offset, from->row_pitch, rows};
     const DkImageRect r = {x, y, layer + z, w, h, 1};
-    pass_barrier(c);
+    pass_barrier(c, BAR_FULL);
     flush_barrier(c);
     dkCmdBufCopyBufferToImage(c->cb, &cb, &v, &r, 0);
     c->drawn = 1;
@@ -3895,7 +4051,7 @@ void gpu_dk_cmd_copy_tex_to_buf(gpu_cmd* c, gpu_buffer dst, const gpu_footprint*
     }
     const uint32_t rows = t->block ? (r.height + 3) / 4 : r.height;
     const DkCopyBuf cb = {b->gpu + to->offset, to->row_pitch, rows};
-    pass_barrier(c);
+    pass_barrier(c, BAR_FULL);
     flush_barrier(c);
     dkCmdBufCopyImageToBuffer(c->cb, &v, &r, &cb, 0);
     c->drawn = 1;
@@ -3939,7 +4095,7 @@ void gpu_dk_cmd_resolve(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, gpu_textu
     uint32_t sl, dl;
     copy_view(s, src_sub, &sv, &sl);
     copy_view(d, dst_sub, &dv, &dl);
-    pass_barrier(c);
+    pass_barrier(c, BAR_FULL);
     flush_barrier(c);
     dkCmdBufResolveImage(c->cb, &sv, &dv);
     c->drawn = 1;

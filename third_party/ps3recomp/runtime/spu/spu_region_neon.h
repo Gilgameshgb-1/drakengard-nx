@@ -123,8 +123,19 @@ SPRN __m128i _mm_srai_epi16(__m128i a, int n) { return vreinterpretq_u32_s16(vsh
 SPRN __m128i _mm_shuffle_epi8(__m128i a, __m128i b) {
     return vreinterpretq_u32_u8(vqtbl1q_u8(SPRN_U8(a), vandq_u8(SPRN_U8(b), vdupq_n_u8(0x8F))));
 }
-#define _mm_shuffle_epi32(a, imm) \
-    ((__m128i)__builtin_shufflevector((uint32x4_t)(a), (uint32x4_t)(a), (imm) & 3, ((imm) >> 2) & 3, ((imm) >> 4) & 3, ((imm) >> 6) & 3))
+/* one word four times, a turn, and the words of each half exchanged are one step each; anything else a table lookup.
+ * GCC made that one of two registers from the same vector twice, at nearly twice the cost. */
+#if defined(__clang__)
+#define SPRN_PERM(a, i0, i1, i2, i3) __builtin_shufflevector((a), (a), i0, i1, i2, i3)
+#else
+#define SPRN_PERM(a, i0, i1, i2, i3) __builtin_shuffle((a), ((uint32x4_t){ i0, i1, i2, i3 }))
+#endif
+#define _mm_shuffle_epi32(a, imm) __extension__({ const uint32x4_t s_ = (uint32x4_t)(a); (__m128i)( \
+    (imm) == 0x00 ? vdupq_laneq_u32(s_, 0) : (imm) == 0x55 ? vdupq_laneq_u32(s_, 1) : \
+    (imm) == 0xAA ? vdupq_laneq_u32(s_, 2) : (imm) == 0xFF ? vdupq_laneq_u32(s_, 3) : \
+    (imm) == 0x39 ? vextq_u32(s_, s_, 1) : (imm) == 0x4E ? vextq_u32(s_, s_, 2) : (imm) == 0x93 ? vextq_u32(s_, s_, 3) : \
+    (imm) == 0xB1 ? vrev64q_u32(s_) : \
+    SPRN_PERM(s_, (imm) & 3, ((imm) >> 2) & 3, ((imm) >> 4) & 3, ((imm) >> 6) & 3)); })
 /* whole-register byte shifts by a constant: in from zero */
 #define _mm_srli_si128(a, n) \
     ((n) >= 16 ? vdupq_n_u32(0) : vreinterpretq_u32_u8(vextq_u8(SPRN_U8(a), vdupq_n_u8(0), (n) & 15)))
@@ -138,8 +149,8 @@ SPRN __m128 _mm_blendv_ps(__m128 a, __m128 b, __m128 m) {
     return vbslq_f32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(m), 31)), b, a);
 }
 SPRN int _mm_movemask_ps(__m128 a) {
-    static const int32_t sh[4] = { 0, 1, 2, 3 };
-    return (int)vaddvq_u32(vshlq_u32(vshrq_n_u32(vreinterpretq_u32_f32(a), 31), vld1q_s32(sh)));
+    const uint32x4_t bit = { 1, 2, 4, 8 };
+    return (int)vaddvq_u32(vandq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(a), 31)), bit));
 }
 
 /* ---- single precision: FPCR's rounding and flush ---- */

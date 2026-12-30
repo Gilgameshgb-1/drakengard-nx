@@ -29,11 +29,12 @@ A static recompilation port of ***Drakengard 3*** (PS3) to **Nintendo Switch hom
 
 ## Current Status
 
-- **Boots to Title Screen & Plays Bink Movies** (audio + video).
-- **In-Game Playable (Chapter 0 Battle)**: ~16–22 FPS on handheld Switch (1581 MHz CPU / 460 MHz GPU / 1600 MHz RAM) with 0 ms async shader wait, native UE3 GC (eliminating 200–350 ms GC hitches), native collision, and PPU↔SPU lock-line coherency restored.
-- **Known Work in Progress**:
-  - Some UI serif font strings (e.g. enemy nameplate / title prompt) exhibit glyph clipping.
-  - Ongoing CPU optimization (`spu_0000` MultiStream audio mixer & RSX FIFO thread) toward locked 30 FPS.
+- **Boots to the title screen and plays the Bink movies** (audio and video).
+- **Playable**: The first two missions have been played to the end on a console, and the game writes its save without errors (that it loads again after a restart is still to be confirmed). Battles run at about 26 FPS on average on a handheld Switch (1581 MHz CPU / 460 MHz GPU / 1600 MHz RAM), with short drops below 18 FPS in the heaviest moments.
+- **Known shaders load before the game starts**, behind a progress bar (B skips it). The console adds every shader it meets to its own list, so a first run still compiles while you play, and later runs hardly do.
+- **Known work in progress**:
+  - Reaching a steady 30 FPS. The drops in heavy fights come mostly from the processor, and some scenes of the second mission also keep the GPU busy for more than a 30 FPS frame allows.
+  - Nothing after the second mission has been tested on a console yet.
 
 ---
 
@@ -84,6 +85,8 @@ Verifies portable runtime logic and NEON/SIMD parity tests on your host PC:
 - Full build log: `logs\build_nx.log`
 - *(Note: The first build compiling all 14 lifted `ppu_recomp_*.cpp` translation units takes significant time; subsequent incremental builds of `src/` take ~20 seconds. Avoid `-Reconfigure` unless CMake options change.)*
 
+Optional: `-Order <file>` places the listed functions next to each other in the binary, which is meant to save instruction cache misses (its gain has not been measured by itself). Make the list from a profile of your own run with `python tools\order_functions.py`. It holds names from the game's lifted code, so keep it in a git-ignored folder such as `out/`.
+
 ---
 
 ## Switch SD Card Layout & Deployment
@@ -121,8 +124,20 @@ EVQ_ADDR_WAIT=1           # Horizon kernel address arbitration for LV2 event que
 USLEEP_NX=1               # Horizon usleep fast-path
 DRK_THREAD_ALLOC=1        # Per-thread rpmalloc allocator
 DRK_THREAD_ALLOC_MB=64    # Shader-compiler arena budget (MiB)
-PERF=1                    # Frametime & per-thread CPU telemetry in SD_LOG/drakengard_log.txt
 ```
+
+The options below are on by default, so a `settings.txt` is not needed. Set one to `0` to turn it off, for example to find out whether it causes a problem:
+```ini
+DRK_PRELOAD=0             # Load the known shaders behind a progress bar before the game starts
+DRK_SPLIT_DRAWS=0         # Send a frame's work to the GPU in parts (default: every 96 draws)
+DRK_PLACES=0              # Thread priorities for the busy game, render and sound threads
+DRK_FLIP_SOON=0           # Show a finished frame at once instead of at the next 60 Hz beat
+DRK_FULL_RATE=0           # Aim the game's own frame limiter at a steady 30 FPS
+DRK_POLLS=0               # Let the render thread sleep while it waits for the GPU
+DRK_PHYS=0                # At most two longer physics steps in a slow frame instead of many short ones
+```
+
+For measuring, `DRK_PERF_AB=<frames>` lets several setups take turns while the game runs and writes one timing line for each to the log. `src/gpu/rsx_deko3d_backend.c` lists the setups.
 
 ---
 
@@ -140,3 +155,4 @@ PERF=1                    # Frametime & per-thread CPU telemetry in SD_LOG/drake
 - **[`liartes/demons-souls-nx`](https://github.com/liartes/demons-souls-nx)** — Primary Nintendo Switch `ps3recomp` + `deko3D` + `uam` + Horizon OS platform architecture reference.
 - **[devkitPro](https://devkitpro.org/)** — `devkitA64`, `libnx`, `deko3d`, and `uam`.
 - **[rpmalloc](https://github.com/mjansson/rpmalloc)**, **[glslang](https://github.com/KhronosGroup/glslang)**, **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)**, and **SPIRV-Tools**.
+- **[AMD FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)** (MIT).

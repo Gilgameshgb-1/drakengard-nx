@@ -26,7 +26,14 @@ typedef struct NxSystem {
 void nx_system_read(NxSystem* out);
 void nx_system_log(const NxSystem* s);
 void nx_system_clocks(void);
+void nx_system_clocks_poll(void);   /* now and then while the title runs: DRK_GPU_MHZ above 460 */
+void nx_system_clocks_end(void);
 bool nx_system_room(uint64_t size);
+int nx_pad_b(int start);   /* 1: from here on; 0: whether B was pressed since the last call */
+/* Between two looks a guest thread takes at a label: until the next nx_poll_wake, or so long; not at all when there was
+ * one since *seen, the thread's own, which each wait leaves for the next. */
+void nx_poll_wait(uint64_t us, uint32_t* seen);
+void nx_poll_wake(void);
 
 #ifdef __cplusplus
 }

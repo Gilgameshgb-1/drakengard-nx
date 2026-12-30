@@ -88,6 +88,7 @@ typedef struct sw_thread {
     Handle            handle;               /* its own, set when it starts (0 before) */
     u64               ticks_seen;           /* its CPU ticks at the last report */
     u64               prof_ticks;           /* ... at the profiler's last look (PS3_SWITCH_PROFILE) */
+    int               prof_known;           /* that look found it waiting, and its callers were recorded */
 } sw_thread;
 
 static Mutex      s_mu;
@@ -276,11 +277,52 @@ void ps3_switch_thread_unboost(int was)
     if (was >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)was);
 }
 
+/* The title's heavy threads and the one that brings it the GPU's results run ahead of the background work, by name.
+ * Every thread made here starts at 59, the one priority with time slices, and takes turns of 10 ms with the others;
+ * from 28 to 58 a thread runs until it waits. DRK_THREAD_PRIO="<name>=<priority>,..." replaces the list. */
+static int s_places = 0;
+static u32 place_rule(const char* name)
+{
+    static const char* list;
+    if (!list) {
+        const char* e = getenv("DRK_THREAD_PRIO");
+        list = e ? e : "GameThread=58,RenderingThread=58,de_fence=43";
+    }
+    const size_t n = strlen(name);
+    if (!n) return 0;
+    for (const char* p = list; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
+        if (!strncmp(p, name, n) && p[n] == '=') {
+            const u32 v = (u32)strtoul(p + n + 1, NULL, 10);
+            return v >= 28 && v <= 59 ? v : 0;
+        }
+    return 0;
+}
+static void place_locked(sw_thread* t)
+{
+    const u32 v = place_rule(t->name);
+    if (!v || !t->handle || t->finished) return;
+    const Result rc = svcSetThreadPriority(t->handle, s_places ? v : 59);
+    static int said;
+    if (said++ < 12) fprintf(stderr, "[switch-thread] \"%s\" at priority %u%s\n", t->name, s_places ? v : 59u,
+                             R_SUCCEEDED(rc) ? "" : " (refused)");
+}
+void ps3_switch_thread_places(int on)
+{
+    mutexLock(&s_mu);
+    s_places = on;
+    for (sw_thread* t = s_live; t; t = t->next) place_locked(t);
+    mutexUnlock(&s_mu);
+}
+
 int pthread_setname_np(pthread_t pt, const char* name)
 {
     mutexLock(&s_mu);
     for (sw_thread* t = s_live; t; t = t->next)
-        if (pthread_equal(t->pt, pt)) { snprintf(t->name, sizeof t->name, "%s", name ? name : ""); break; }
+        if (pthread_equal(t->pt, pt)) {
+            snprintf(t->name, sizeof t->name, "%s", name ? name : "");
+            if (s_places) place_locked(t);
+            break;
+        }
     mutexUnlock(&s_mu);
     return 0;
 }
@@ -386,8 +428,21 @@ static void cpu_report_loop(void* arg)
  * the libnx main thread), then pc and lr as offsets into this module (0xFFFFFFFF
  * outside it). The file starts with "DOD3PRF1", the sampling period in
  * microseconds and the module's base. A thread with no name is named by its
- * routine ("fn+<offset>"). */
+ * routine ("fn+<offset>").
+ * PS3_SWITCH_PROFILE_WAITS=<name>,<name>...: these threads ("main" the libnx
+ * main one, "-" those with no name) are looked at every time, running or not,
+ * with their callers: their flags have 2, and 4 when they did not run since
+ * the last look; PROF_MORE records follow, each with two return addresses
+ * more. Flags with 8 say that nothing changed since the thread's record
+ * before. PROF_MARK records, a few a second, say when: the milliseconds since
+ * the start and the frames presented, then (flags 1) the last frame's draws
+ * and the measuring run's phase. */
 typedef struct { u16 name, flags; u32 pc, lr; } prof_rec;
+#define PROF_MORE   0xFFFFu
+#define PROF_MARK   0xFFFEu
+#define PROF_DEPTH  12
+volatile u32 g_ps3_prof_frames, g_ps3_prof_draws, g_ps3_prof_phase;   /* the renderer's */
+static const char* s_prof_waits;
 #define PROF_NAMES  192
 #define PROF_BUF    8192
 static char     s_prof_names[PROF_NAMES][40];
@@ -411,20 +466,62 @@ static u16 prof_name(const char* name)
 }
 static u32 prof_off(u64 a) { return a >= s_prof_base && a - s_prof_base < s_prof_size ? (u32)(a - s_prof_base) : 0xFFFFFFFFu; }
 
+/* 1 for a thread of PS3_SWITCH_PROFILE_WAITS. */
+static int prof_watched(const char* name)
+{
+    if (!s_prof_waits) return 0;
+    const size_t n = strlen(name);
+    for (const char* p = s_prof_waits; *p; p++) {
+        if (!strncmp(p, name, n) && (p[n] == ',' || !p[n])) return 1;
+        p = strchr(p, ',');
+        if (!p) break;
+    }
+    return 0;
+}
+
+/* The return addresses on a paused thread's stack, from its frame pointer up. */
+static int prof_callers(u64 fp, u64 sp, u32* at, int max)
+{
+    MemoryInfo mi;
+    u32 pi;
+    int n = 0;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, sp)) || !(mi.perm & Perm_R)) return 0;
+    const u64 end = mi.addr + mi.size;
+    while (n < max && fp >= sp && fp + 16 <= end && !(fp & 7)) {
+        u64 frame[2];   /* the caller's frame, the return address */
+        memcpy(frame, (const void*)(uintptr_t)fp, sizeof frame);
+        at[n++] = prof_off(frame[1]);
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    return n;
+}
+
 /* One thread looked at: 1 if it was sampled. Under s_mu (the name and the record are the sampler's alone). */
 static int prof_sample(Handle h, const char* name, u16 flags)
 {
     if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) return 0;
     ThreadContext c;
+    u32 up[PROF_DEPTH];
     const Result rc = svcGetThreadContext3(&c, h);
+    const int n = R_SUCCEEDED(rc) && (flags & 2) ? prof_callers(c.fp, c.sp, up, PROF_DEPTH) : 0;
     svcSetThreadActivity(h, ThreadActivity_Runnable);
-    if (R_FAILED(rc) || s_prof_n == PROF_BUF) return 0;
+    if (R_FAILED(rc) || s_prof_n + 1 + (n + 1) / 2 > PROF_BUF) return 0;
     prof_rec* r = &s_prof_buf[s_prof_n++];
     r->name = prof_name(name);
     r->flags = flags;
     r->pc = prof_off(c.pc.x);
     r->lr = prof_off(c.lr);
+    for (int i = 0; i < n; i += 2)
+        s_prof_buf[s_prof_n++] = (prof_rec){ PROF_MORE, (u16)(n - i > 1 ? 2 : 1), up[i], n - i > 1 ? up[i + 1] : 0 };
     return 1;
+}
+
+static void prof_mark(u64 from)
+{
+    if (s_prof_n + 2 > PROF_BUF) return;
+    s_prof_buf[s_prof_n++] = (prof_rec){ PROF_MARK, 0, (u32)(armTicksToNs(armGetSystemTick() - from) / 1000000u), g_ps3_prof_frames };
+    s_prof_buf[s_prof_n++] = (prof_rec){ PROF_MARK, 1, g_ps3_prof_draws, g_ps3_prof_phase };
 }
 
 /* The names are the sampler's alone, so no lock. */
@@ -447,9 +544,13 @@ static void prof_loop(void* arg)
     const Handle main_thread = envGetMainThreadHandle();
     u64 main_ticks = 0;
     u64 last_flush = armGetSystemTick();
+    const u64 from = last_flush;
+    const int main_too = prof_watched("main");
+    unsigned turn = 0;
     char name[40];
     for (;;) {
         svcSleepThread(4000000);   /* 250 a second */
+        if (turn++ % 64u == 0) prof_mark(from);
         /* a copy of what is needed under the lock, the records too: the file is written outside it */
         static prof_rec out[PROF_BUF];
         int n_out = 0;
@@ -457,18 +558,26 @@ static void prof_loop(void* arg)
         for (sw_thread* t = s_live; t; t = t->next) {
             if (!t->handle || t->finished) continue;
             u64 ticks = 0;
-            if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t->handle, UINT64_MAX)) || ticks == t->prof_ticks)
-                continue;   /* it did not run since the last look */
+            if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t->handle, UINT64_MAX))) continue;
+            const u16 still = ticks == t->prof_ticks ? 4 : 0;   /* it did not run since the last look */
+            const u16 waits = prof_watched(t->name[0] ? t->name : "-") ? 2 : 0;
+            if (still && !waits) continue;
             t->prof_ticks = ticks;
             if (t->name[0]) snprintf(name, sizeof name, "%s", t->name);
+            else if (waits) snprintf(name, sizeof name, "fn+0x%x#%x", (unsigned)prof_off((u64)(uintptr_t)t->fn), (unsigned)t->handle);
             else snprintf(name, sizeof name, "fn+0x%x", (unsigned)prof_off((u64)(uintptr_t)t->fn));
-            (void)prof_sample(t->handle, name, 0);
+            if (still && t->prof_known) {
+                if (s_prof_n < PROF_BUF) s_prof_buf[s_prof_n++] = (prof_rec){ prof_name(name), still | waits | 8, 0, 0 };
+                continue;
+            }
+            t->prof_known = prof_sample(t->handle, name, still | waits) && still;
         }
         u64 ticks = 0;
         if (main_thread && R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, main_thread, UINT64_MAX)) &&
-            ticks != main_ticks) {
+            (main_too || ticks != main_ticks)) {
+            const u16 still = ticks == main_ticks ? 4 : 0;
             main_ticks = ticks;
-            (void)prof_sample(main_thread, "main (libnx)", 1);
+            (void)prof_sample(main_thread, "main (libnx)", 1 | still | (main_too ? 2 : 0));
         }
         if (s_prof_n) { memcpy(out, s_prof_buf, (size_t)s_prof_n * sizeof out[0]); n_out = s_prof_n; s_prof_n = 0; }
         mutexUnlock(&s_mu);
@@ -493,8 +602,11 @@ static void prof_start(void)
     u64 end = mi.addr + mi.size;
     for (int i = 0; i < 2 && R_SUCCEEDED(svcQueryMemory(&mi, &pi, end)) && mi.type != MemType_Unmapped; i++) end = mi.addr + mi.size;
     s_prof_size = end - s_prof_base;
+    s_prof_waits = getenv("PS3_SWITCH_PROFILE_WAITS");
+    if (s_prof_waits && !*s_prof_waits) s_prof_waits = NULL;
     s_prof_file = fopen(path, "wb");
     if (!s_prof_file) { fprintf(stderr, "[switch-profile] %s could not be made\n", path); return; }
+    setvbuf(s_prof_file, NULL, _IOFBF, 256u << 10);   /* (flushed every two seconds) */
     snprintf(s_prof_names_path, sizeof s_prof_names_path, "%s.names", path);
     const u32 period_us = 4000;
     fwrite("DOD3PRF1", 1, 8, s_prof_file);

@@ -155,6 +155,18 @@ static volatile int s_flip_pending = 0;
  * the RSX has executed the preparation, and a title paces on that. */
 static volatile int s_prepared_id = -1;
 static int s_prepare_used = 0;
+/* The beat brought forward (cellGcm_early_beat). A title that flips from its
+ * vblank handler, at most every second vblank, waits for a whole beat more
+ * when its frame is a moment late: 34 ms of work take 50. A console's display
+ * gives it no choice; here the picture is on its way to the screen already.
+ * So once a prepared frame waits and the title's own interval has passed, the
+ * host makes the next vblank happen now, and counts the ones after it from
+ * there. The title still never flips sooner than its handler lets it. */
+static volatile int s_early_beat;      /* the vblanks of the title's interval; 0: off */
+static volatile int s_prepared_told;   /* how many beats the prepared frame has had for itself */
+static u64 s_prepared_told_ns, s_flipped_ns;
+void cellGcm_set_early_beat(int vblanks) { s_early_beat = vblanks; }
+int cellGcm_early_beat(void);
 static s32 gcm_flip_request(u32 bufferId, int in_fifo);   /* defined with the flip HLE below */
 static volatile int s_recycle_in_progress = 0;   /* see cellGcm_fifo_recycle */
 static const char* volatile s_last_why = "";    /* why the last drain pass stopped */
@@ -1013,6 +1025,11 @@ static int gcm_flip_adaptive(void)
     }
     return s_flip_pacing;
 }
+/* The same choice while the title runs (DRK_PERF_AB): both ways complete a flip from the same state. */
+void cellGcm_set_flip_pacing(int adaptive)
+{
+    s_flip_pacing = adaptive ? 1 : 0;
+}
 static void gcm_flip_adaptive_poll(void)
 {
     if (!gcm_flip_adaptive()) return;
@@ -1020,7 +1037,10 @@ static void gcm_flip_adaptive_poll(void)
     FLIP_LOCK();
     const int due = !s_flip_done_any || now - s_flip_done_ns >= GCM_FLIP_PERIOD_NS;
     const int complete = due && s_flip_status == CELL_GCM_FLIP_STATUS_WAITING && gcm_flip_executed_take();
-    if (complete) { s_flip_tick_seq = s_flip_req_seq; s_flip_done_ns = now; s_flip_done_any = 1; }
+    if (complete) {
+        s_flip_tick_seq = s_flip_req_seq; s_flip_done_ns = now; s_flip_done_any = 1;
+        s_last_flip_time = ps3_system_time_us();   /* as on the beat */
+    }
     FLIP_UNLOCK();
     if (!complete) return;
     GCM_PENDING_SET(2);
@@ -1202,6 +1222,22 @@ void ppu_gcm_pump(void)
 /* Back-compat: the old direct entry points now just mark a tick pending (so any
  * caller other than the ticker still works) -- delivery stays on the main thread. */
 void cellGcmTickVBlank(void) { s_vblank_count++; GCM_PENDING_SET(1); }
+/* 1: the host is to make a vblank now (see s_early_beat). Again after 2 ms, at
+ * most twice, for a handler that counts its beats and is one short: beats that
+ * fall together while the host is busy are delivered as one. */
+int cellGcm_early_beat(void)
+{
+    if (!s_early_beat || s_prepared_id < 0 || s_prepared_told > 2) return 0;
+    /* The frame's user command first: it is what tells the title's handler
+     * which buffer to flip, and the pump runs a vblank before commands. */
+    if (*(volatile u32*)&s_user_qhead != *(volatile u32*)&s_user_qtail) return 0;
+    const u64 now = get_timestamp_ns();
+    if (now - s_flipped_ns < (u64)s_early_beat * 16666667ull - 300000ull) return 0;
+    if (s_prepared_told && now - s_prepared_told_ns < 2000000ull) return 0;
+    s_prepared_told++;
+    s_prepared_told_ns = now;
+    return 1;
+}
 /* Only deliver a flip completion when a flip is actually outstanding.
  *
  * Ticking unconditionally at 60 Hz fires the guest's flip handler even when
@@ -2748,7 +2784,7 @@ static void gcm_fire_pos_flip(rsx_state* st)
     }
     s_flip_direct_pending = 1;
     FLIP_UNLOCK();
-    if (s_pos_flip_prepare) s_prepared_id = (int)(id & 7u);
+    if (s_pos_flip_prepare) { s_prepared_told = 0; s_prepared_id = (int)(id & 7u); }
     gcm_report_copies_flush();
     if (g_gcm_fifo_flip_hook) g_gcm_fifo_flip_hook();
     rsx_draw_engine_fifo_flip(s_current_display_buffer_id);
@@ -3380,6 +3416,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 s_flip_req_seq++;
                 s_flip_direct_pending = 1;
                 FLIP_UNLOCK();
+                s_prepared_told = 0;
                 s_prepared_id = (int)(w & 7u);
             } else {
                 cellGcmSetFlipCommand(w & 0xFFu);
@@ -5598,7 +5635,7 @@ s32 cellGcmSetFlipImmediate(u32 bufferId)
          * this flip; a second one would re-present the same buffer. Until
          * the drain gets there the hardware answer is failure, and the title
          * keeps the id pending and asks again next vblank. */
-        if (s_prepared_id == (int)bufferId) { s_prepared_id = -1; return CELL_OK; }
+        if (s_prepared_id == (int)bufferId) { s_prepared_id = -1; s_flipped_ns = get_timestamp_ns(); return CELL_OK; }
         { static unsigned long n = 0; if (++n <= 4 || (n % 2000) == 0)
             fprintf(stderr, "[cellGcmSys] SetFlipImmediate(%u): not prepared yet (#%lu, prepared=%d)\n",
                     bufferId, n, s_prepared_id); }

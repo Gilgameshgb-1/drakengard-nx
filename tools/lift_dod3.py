@@ -38,7 +38,7 @@ EXPECTED_SHA256_PREFIX = "ed89e80f2336a948"
 
 # Native port hooks required by dod3-recomp (1.01 EBOOT addresses)
 PPU_CODE_END = "0x157fc00"
-PPU_HOOK_ADDRS = ("0x000C1E50", "0x00EE7728", "0x00272E58")
+PPU_HOOK_ADDRS = ("0x000C1E50", "0x00EE7728", "0x00272E58", "0x005EF4F8")
 
 # Raw SPURS job binaries embedded inside 1.01 EBOOT.elf: (file_offset, size)
 RAW_SPURS_JOBS = (

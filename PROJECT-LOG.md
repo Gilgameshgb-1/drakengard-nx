@@ -583,3 +583,28 @@
   - Added 64-bit sampler-table hash fast-reject and `__builtin_ctz` active-slot hashing in `src/gpu/rsx_deko3d_backend.c`, and removed temporary `[de-title]` PPM dumps and `dbg_vs`/`dbg_ps` `strdup` allocations.
 - **Title font finding**: `out/sd_pull/t127_gray_x3.png` confirmed CPU-side `512x32 BC3` bytes of `"Press the START Button"` are 100% crisp.
 - **Verification**: `.\tools\build_pc.ps1` PASS (Exit 0, `5.94s`); `.\tools\build_nx.ps1 -Jobs 8` PASS (Exit 0, full lifted PPU/SPU rebuild after `ppu_vm_fast.h` fix, `drakengard_nx.nro` = `279,959,749 B`, `NRO0` VALID).
+
+### Clipped UI Text and Enemy Bar Fix (Short-Texture Tile Height) — 2026-12-30
+- **Symptom**: `"Press the START Button"`, enemy names and the lower-right name and bar had slices missing, although the CPU-side texture bytes were intact.
+- **Root cause**: deko3D picks an image's tile height from 1.5x its row count. For 6 to 8 rows (BC textures 21 to 32 px high, such as the `512x32 BC3` title text; uncompressed textures 6 to 8 px high) that gives two GOBs, but `calcLevelOffset` sizes the storage for one. The upload then reached 32,256 bytes into 16,384 of storage, past the end and into the next texture.
+- **Fix (`src/gpu/gpu_dk.c`, `layout_maker`)**: Request `DkImageFlags_CustomTileSize` with `DkTileSize_OneGob` for images of 8 rows or fewer.
+- **Verification**: deko3D's layout arithmetic, run on the host over heights 1 to 2048, overruns only at those heights before the fix and at none after. On the Switch, in a test build that also held the uncommitted FPS changes, captures show the title prompt, the name `"Titan"` and its bar complete, with no GPU errors in the log. Other enemy names were not captured.
+
+### Battle Frame Rate: Causes, Fixes and Shader Preload — 2026-12-30
+- **Result**: Battles went from 16 to 22 FPS to about 26 on average (446 seconds of battle on a console at 460 MHz GPU, two missions played to the end, no crash). 4% of those seconds were under 18 FPS, 40% under 25. The goal of a steady 30 is not reached.
+- **GPU**:
+  - RSX vertex programs count anything times zero as zero. uam now emits Maxwell's own zero-multiply mode for that (`DRK_VS_FMZ`), in place of the compare and select around every multiply.
+  - Textures with the RSX gamma bits get sRGB views (`RSX_NATIVE_GAMMA`), and shadow map compares a comparing sampler (`RSX_NATIVE_SHADOW`). Before, pixel programs did both by hand: a synthetic 4-tap shadow program went from 319 to 128 instructions. Clamps that cannot change a value are left out (`RSX_FP_LEAN`).
+  - A frame's commands go to the GPU in parts (`DRK_SPLIT_DRAWS`), so it works while the CPU still records.
+- **Frame timing**: A finished frame's flip no longer waits for the next 60 Hz beat (`DRK_FLIP_SOON`), the title's limiter aims at 30 (`DRK_FULL_RATE`), and the render thread sleeps between its looks at the GPU's fence (`DRK_POLLS`).
+- **CPU**: Slow frames are not the GPU's. In one, the game thread worked 38.7 ms and then waited about 30 ms for physics (2 ms in calm seconds).
+  - `DRK_PHYS`: at most two longer physics steps in a slow frame. Compared within one run it does not raise the average (38.7 ms a frame on, 38.6 off), but the game thread waits 1.7 ms less for physics.
+  - The MP3 decoder and the MultiStream effect loops use NEON, and the SPU regions got better NEON forms.
+  - `-DDRK_ORDER=<file>` / `build_nx.ps1 -Order`: links the functions a profile names next to each other. 99% of the profile's samples then sit in 11 blocks of 2 MB instead of 79. Its gain in FPS was not measured by itself. The list names lifted functions, so it stays in a git-ignored folder.
+- **Settings**: The defaults in the code are now the tested ones, so `settings.txt` is optional.
+- **Black textures**: Draws were left out while a shader that was not in the cache compiled. `rsx_draw_engine_preload` now builds every pipeline earlier runs met before the title starts, behind a progress bar (`DRK_PRELOAD`).
+- **Measuring**: `DRK_PERF_AB` and `DRK_PERF_PHASES` let setups take turns in one run (`[de-perf]` lines), and `PS3_SWITCH_PROFILE` writes a sampling profile for `third_party/ps3recomp/tools/switch_profile.py`.
+- **In the code but off, not proven on a console**: `DRK_SCENE_SCALE` (a smaller 3D picture upscaled with AMD FSR 1, interface at full size), `DRK_TILED`, `DRK_ZCULL_KEEP`, `DRK_LIGHT_BARRIERS`, `RSX_FEEDBACK_LIVE`, `DRK_FIFO_KICK`, `DRK_MIPS`.
+- **Still open**: some scenes of the second mission need 31 to 36 ms of GPU a frame, and the game thread waits 5.8 ms a frame in `func_008DA974` there.
+- **Correction**: in the `[switch-cpu]` log lines, `main` is the RSX and present thread, not the game thread.
+- **Verification**: `.\tools\build_pc.ps1` PASS (Exit 0); `.\tools\build_nx.ps1` PASS (Exit 0, `drakengard_nx.nro` = `278,960,244 B`, `NRO0` VALID). The console figures are from the same code with the measuring lines on; the build without the test tools has not been played yet.

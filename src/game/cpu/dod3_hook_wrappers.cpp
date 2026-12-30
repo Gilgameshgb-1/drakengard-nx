@@ -4,6 +4,7 @@
  *   func_000C1E50  UObject::CollectGarbage
  *   func_00EE7728  FArchiveRealtimeGC reachability pass
  *   func_00272E58  float-heavy collision test
+ * (a fourth, func_005EF4F8, the physics tick, has its wrapper in src/game_boot.cpp)
  *
  * dod3-recomp provides native optimized implementations for these in
  * refs/dod3-recomp/src/{patches/gc.cpp, patches/gc_native.cpp,

@@ -17,12 +17,12 @@ extern "C" {
 
 typedef struct {
     float overlap[32][18];   /* the IMDCT's second half, added to the next granule */
-    float synth[16][32];     /* the last 16 matrixed vectors (32 values each) */
+    float synth[32][16];     /* the last 16 matrixed vectors, by value, the oldest first */
 } dod3_mp3_channel;
 
 typedef struct {
     dod3_mp3_channel ch[2];
-    int32_t synth_pos;       /* ring position in synth[], both channels */
+    int32_t synth_pos;       /* (not used: synth[] is in the order of time) */
     int32_t reserv_len;      /* bytes of main data kept for the next frame */
     uint8_t reserv[512];     /* the bit reservoir: the main data stream's tail */
 } dod3_mp3;

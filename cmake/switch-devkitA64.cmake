@@ -94,14 +94,29 @@ set(CMAKE_ASM_FLAGS_INIT "${_SWITCH_ARCH_FLAGS}")
 # Windows shells without DEVKITPRO exported still link deterministically.
 set(_SWITCH_SPECS_SRC "${NX_ROOT}/switch.specs")
 file(READ "${_SWITCH_SPECS_SRC}" _SWITCH_SPECS_CONTENT)
+# DRK_ORDER=<file>: a linker script of tools/order_functions.py in place of libnx's own (the hot functions together).
+set(DRK_ORDER "" CACHE FILEPATH "Linker script made by tools/order_functions.py; empty: libnx's switch.ld")
+set(_SWITCH_LD "${NX_ROOT}/switch.ld")
+if(DRK_ORDER)
+    if(NOT EXISTS "${DRK_ORDER}")
+        message(FATAL_ERROR "DRK_ORDER: ${DRK_ORDER} does not exist")
+    endif()
+    file(TO_CMAKE_PATH "${DRK_ORDER}" _SWITCH_LD)
+endif()
 string(REPLACE
     "%:getenv(DEVKITPRO /libnx/switch.ld)"
-    "${NX_ROOT}/switch.ld"
+    "${_SWITCH_LD}"
     _SWITCH_SPECS_CONTENT
     "${_SWITCH_SPECS_CONTENT}"
 )
 set(_SWITCH_SPECS_DST "${CMAKE_BINARY_DIR}/switch.specs")
-file(WRITE "${_SWITCH_SPECS_DST}" "${_SWITCH_SPECS_CONTENT}")
+set(_SWITCH_SPECS_NOW "")
+if(EXISTS "${_SWITCH_SPECS_DST}")
+    file(READ "${_SWITCH_SPECS_DST}" _SWITCH_SPECS_NOW)
+endif()
+if(NOT _SWITCH_SPECS_NOW STREQUAL _SWITCH_SPECS_CONTENT)   # (the link depends on it: written only when it changes)
+    file(WRITE "${_SWITCH_SPECS_DST}" "${_SWITCH_SPECS_CONTENT}")
+endif()
 
 set(CMAKE_EXE_LINKER_FLAGS_INIT "\"-specs=${_SWITCH_SPECS_DST}\" -Wl,--gc-sections -Wl,--no-relax")
 set(CMAKE_DL_LIBS "")

@@ -704,12 +704,17 @@ int gpu_dk_sc_dksh(gpu_sc_stage stage, const uint32_t* words, size_t nwords,
 
 /* ---- Test suites -------------------------------------------------------- */
 
-int main() {
+static int preload_tell(uint32_t done, uint32_t total) {
+    static uint32_t calls; if (!(calls++ % 100) || done == total) std::printf("preload %u of %u\n", done, total);
+    return 0;
+}
+/* <folder of a list>: its pipelines made before the start, from build/pc_de_cache's pack (which stays) */
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     vm_base = s_fake_vm;
     std::memset(s_fake_vm, 0, sizeof(s_fake_vm));
-    std::filesystem::remove_all("build/pc_de_cache");
+    if (argc < 2) std::filesystem::remove_all("build/pc_de_cache");
 
     std::printf("=== drk_deko3d_pc_test (rsx_draw_engine + rsx_deko3d_backend + uam) ===\n");
 
@@ -719,6 +724,13 @@ int main() {
     CHECK(be != nullptr, "Backend not registered");
     const int rc = rsx_draw_engine_init(1280, 720);
     CHECK(rc == 0, "rsx_draw_engine_init failed: %d", rc);
+    if (argc > 1) {
+        const uint32_t before = g_st.pipes_created;
+        rsx_draw_engine_preload(argv[1], preload_tell);
+        std::printf("=== Preload: pipes=%u dksh_fail=%u assert_fail=%u ===\n", g_st.pipes_created - before, g_st.dksh_failed, g_st.assertions_failed);
+        rsx_draw_engine_shutdown();
+        return g_st.dksh_failed || g_st.assertions_failed;
+    }
     CHECK(g_st.dksh_valid >= 2, "Expected >=2 valid blit DKSH shaders, got %u", g_st.dksh_valid);
     std::printf("[Suite 1] Init + Blit DKSH: PASS (valid_dksh=%u)\n", g_st.dksh_valid);
 

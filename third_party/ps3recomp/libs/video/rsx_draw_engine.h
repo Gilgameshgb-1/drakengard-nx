@@ -74,7 +74,18 @@ typedef struct rsx_be_sampler_desc {
      * title's chroma planes border at 0x80, neutral). */
     u8  border;
     float min_lod, max_lod;
+    /* Only for a backend that says it can (native_units):
+     *  - srgb: the texture's R, G and B are read as sRGB and decoded, which
+     *    the program then leaves out (TEXTURE_ADDRESS gamma);
+     *  - compare: a depth texture's comparison, "reference OP texel" as
+     *    CELL_GCM_TEXTURE_ZFUNC_* numbers it (1 LESS, 3 LEQUAL, 4 GREATER,
+     *    6 GEQUAL), linear and clamped to the edge; 0 none. */
+    u8  srgb, compare, unused[2];
 } rsx_be_sampler_desc;
+
+/* rsx_draw_backend.native_units */
+#define RSX_BE_NATIVE_SRGB    1u   /* sRGB views of R8G8B8A8 and BC1-BC3 textures and of R8G8B8A8 targets */
+#define RSX_BE_NATIVE_SHADOW  2u   /* a comparing sampler for depth_snapshot's textures */
 
 /* The NV4097 render state a pipeline is built from: rsx_live_draw.c's
  * render_state_t (1312-1327) with the D3D12 enums left undecoded, since the
@@ -165,6 +176,10 @@ typedef struct rsx_draw_backend {
      * in when it is decoded, so only a surface bind needs this; 0 means the
      * backend has no view and the engine binds the target itself. */
     u32  (*surface_view)(void* user, u32 surface, u32 remap, u32 rsx_format);
+    /* Optional: the same for a handle color_snapshot or depth_snapshot_rgba8
+     * returned, for a backend whose textures and surfaces are numbered apart
+     * (NULL: surface_view takes those handles as well). */
+    u32  (*texture_view)(void* user, u32 texture, u32 remap, u32 rsx_format);
 
     /* One depth target per guest zeta address. */
     u32  (*depth_target_create)(void* user, u32 w, u32 h);
@@ -229,6 +244,11 @@ typedef struct rsx_draw_backend {
      * Returns 0 when that block is gone (a submit retired it) -- the caller
      * then binds the data again. */
     int  (*reuse_vs_constants)(void* user);
+    /* What has been drawn into the surface so far can be read by the draw
+     * that comes next, though the surface stays its target (NULL: not here).
+     * With g_rsx_feedback_live such a draw samples the target itself, as the
+     * RSX does, instead of a color_snapshot. */
+    void (*feedback_barrier)(void* user, u32 surface);
     void (*bind_ps_constants)(void* user, const void* data, u32 bytes);
     void (*bind_textures)(void* user, const u32* textures,
                           const rsx_be_sampler_desc* samplers, u32 mask);
@@ -316,6 +336,9 @@ typedef struct rsx_draw_backend {
      * a new one and releasing the old (an allocation, a free and a wait for
      * the GPU each time). Zero keeps the create-and-swap. */
     int texture_upload_ordered;
+    /* RSX_BE_NATIVE_*: what bind_textures does for a unit as its sampler
+     * description says, that the fragment program would do otherwise. */
+    u32 native_units;
     /* Optional. A depth target's top-left w x h read as a texture of base
      * format `rsx_fmt` reads the bytes the zeta holds: a fresh texture (a
      * colour target for surface_view) whose texel is what the zeta's bytes,
@@ -663,6 +686,7 @@ void rsx_draw_engine_sync_queries(void);
  * held back until the GPU is past the queries, where the backend has
  * submit_fenced; DOD3_AB=queryasync switches it. */
 extern int g_rsx_query_async;
+extern int g_rsx_feedback_live;   /* RSX_FEEDBACK_LIVE, see feedback_barrier; -1 until it is read */
 /* The vertex constant rows the draw being bound can read: runs of rows its
  * vertex program names (n of them, lo and count each), or n = 0 for all
  * RSX_DSP_NUM_CONSTANTS (a program that indexes them with an address
@@ -698,6 +722,15 @@ void rsx_draw_engine_present_blank(void);
  * here, in order with the draws, exactly as a 0xE944 flip is. Returns 1 when
  * the engine presented; from then on the host clock's presents are ignored. */
 int rsx_draw_engine_fifo_flip(u32 buffer_id);
+
+/* Before the title's start: the pipelines earlier runs met, by the lists of
+ * PS3RECOMP_GUEST_DIR and of `shipped` (another folder, or NULL), so that
+ * none of them is made while playing. tell(done, total) is called between
+ * them, for a progress bar; 1 from it ends the work. */
+void rsx_draw_engine_preload(const char* shipped, int (*tell)(u32 done, u32 total));
+/* From a backend's pipeline_create: this one needs a compiler run, so draws
+ * need not wait for it (RSX_PIPE_QUICK_MS). */
+void rsx_draw_engine_build_slow(void);
 
 /* --- test hooks ---------------------------------------------------------- */
 

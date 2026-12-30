@@ -1443,7 +1443,7 @@ class Emit:
     def commit(self):
         if self.mags or self.magc:
             parts = []
-            for table, f in ((self.mags, "spr_bad"), (self.magc, "spr_badc")):
+            for table, f in ((self.mags, "spr_badl"), (self.magc, "spr_badcl")):
                 by = {}
                 for n, l in table.items():
                     if table is self.magc:
@@ -1454,7 +1454,7 @@ class Emit:
                     e = "spr_mag(%s)" % ns[0]
                     for m in ns[1:]:
                         e = "spr_max(%s, spr_mag(%s))" % (e, m)
-                    parts.append("%s(%s)" % (f, e) if l == 15 else "(%s(%s) & %d)" % (f, e, l))
+                    parts.append("%s(%s, %d)" % (f, e, l))
             self.out("if (SPR_UNLIKELY(%s)) {" % " | ".join(parts))
             self.out("    SPR_SLOW;")
             if self.near:                                   # the exact forms use the host's operations too
@@ -1510,7 +1510,7 @@ class Emit:
             return src[0]
         if n in FP:
             a = ", ".join(self.fvec(v) for v in src)
-            v = self.define("spr_%s(%s)" % (n, a), "spr_r_%s(%s)" % (n, a), src, fp=True, mz=True)
+            v = self.define("spr_%s%s(%s)" % (n, "1" * (d == 1), a), "spr_r_%s(%s)" % (n, a), src, fp=True, mz=True)
             self.hidden.add(v.name)
             self.watch(v, d)
             return v
@@ -1519,7 +1519,7 @@ class Emit:
                 if v.const is None or any((w & 0x7FFFFFFF) >= 0x7F800000 for k, w in enumerate(v.const) if d >> k & 1):
                     self.watch(v, d, self.magc)
             a = ", ".join(self.fvec(v) for v in src)
-            return self.define("spr_%s(%s)" % (n, a), "spr_r_%s(%s)" % (n, a), src, fp=True, wm=True)
+            return self.define("spr_%s%s(%s)" % (n, "1" * (d == 1 and n in ("fcgt", "fceq")), a), "spr_r_%s(%s)" % (n, a), src, fp=True, wm=True)
         need = [k for k in range(4) if d >> k & 1]
         if n in ("rotqbyi", "shlqbyi", "rotqmbyi") and (o.imm & 3) == 0:
             v = src[0]
@@ -1556,6 +1556,14 @@ class Emit:
                     ws = [(w[k] & 3) if k in need else k for k in range(4)]
                     if ws == [0, 1, 2, 3]:
                         return v
+                    # the lanes nobody reads: whatever makes it one word four times, a turn or an exchange in halves
+                    for p in [[k] * 4 for k in range(4)] + [[(i + k) & 3 for i in range(4)] for k in (1, 2, 3)] + [[1, 0, 3, 2]]:
+                        if all(p[k] == ws[k] for k in need):
+                            ws = p
+                            break
+                    else:
+                        if 3 not in need and ws[:3] in ([1, 2, 0], [2, 0, 1]):
+                            return self.define("spr_%s(%s)" % ("yzx" if ws[0] == 1 else "zxy", self.vec(v)), deps=(v,), mz=v.mz)
                     return self.define("_mm_shuffle_epi32(%s, 0x%02X)" % (self.vec(v), sum(x << (2 * i) for i, x in enumerate(ws))), deps=(v,), mz=v.mz)
                 ws = [w[k] if k in need else k for k in range(4)]
                 (a, b), mz = self.same_zeros(a, b)
@@ -1600,9 +1608,13 @@ class Emit:
             if at:
                 v.ins = (n[1], at)
             return v
+        if n in ("frest", "frsqest", "fi") and d == 1:
+            return self.sdefine("spr_%s1(%s)" % (n, ", ".join(self.scalar(v) for v in src)), deps=src)
         args = [self.vec(v) for v in src]
         if o.imm is not None:
             args.append(str(o.imm))
+        if n in ("cflts", "cfltu", "csflt", "cuflt"):       # the host's own, where it has them, under the region's rounding
+            self.rz()
         if n in ROUNDED:
             self.rz()
             self.sure(*src)

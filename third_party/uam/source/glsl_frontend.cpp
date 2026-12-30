@@ -266,7 +266,9 @@ initialize_context(struct gl_context *ctx, gl_api api)
 		pc->MediumInt = pc->HighInt = pc->LowInt;
 		options->MaxIfDepth = 16;
 		options->EmitNoIndirectOutput = sh == PIPE_SHADER_FRAGMENT ? GL_TRUE : GL_FALSE;
-		options->MaxUnrollIterations = 16384;
+		// Drakengard NX (PATCHES.md): a pixel program's own loops (up to 255 passes, one in another) stay loops; unrolled, 15 of
+		// the title's grew to 95 KB to 4 MB and took up to minutes and gigabytes to compile. The translator's 48-pass loops still unroll.
+		options->MaxUnrollIterations = sh == PIPE_SHADER_FRAGMENT ? 64 : 16384;
 		options->LowerCombinedClipCullDistance = GL_TRUE;
 		options->LowerBufferInterfaceBlocks = GL_TRUE;
 	}

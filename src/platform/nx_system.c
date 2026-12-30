@@ -67,7 +67,66 @@ void nx_system_log(const NxSystem* s)
 
 /* Official handheld Boost-RAM configuration 0x92220007:
  * CPU 1020 MHz, GPU 460.8 MHz, RAM 1600 MHz (instead of 1331.2 MHz).
- * DRK_GPU_MHZ in settings.txt: 460 (default), 384, 307, or 0 to leave unchanged. */
+ * DRK_GPU_MHZ in settings.txt: 460 (default), 384, 307, or 0 to leave unchanged; 537, 614, 691 or 768 for more than
+ * the official handheld speed, as far as gpu_cap allows. */
+
+/* The most the GPU gets in handheld mode: what sys-clk allows to spare the battery. 768 MHz, the docked speed, with a
+ * charger that gives full power; on the battery 614 MHz on the later models (v2, Lite, OLED), 460 on the first. */
+static int s_gpu_want, s_gpu_later_model = -1;
+static uint64_t s_gpu_next;
+static int gpu_cap(void)
+{
+    PsmChargerType charger = PsmChargerType_Unconnected;
+    if (R_SUCCEEDED(psmInitialize())) {
+        psmGetChargerType(&charger);
+        psmExit();
+    }
+    if (charger == PsmChargerType_EnoughPower) return 768;
+    return s_gpu_later_model > 0 ? 614 : 460;
+}
+
+void nx_system_clocks_poll(void)
+{
+    if (s_gpu_want <= 460) return;
+    const uint64_t now = armGetSystemTick();
+    if (now < s_gpu_next) return;
+    s_gpu_next = now + armNsToTicks(3000000000ull);   /* (the charger, the dock and the system's own changes) */
+    if (appletGetOperationMode() != AppletOperationMode_Handheld) return;
+    const int cap = gpu_cap(), mhz = s_gpu_want < cap ? s_gpu_want : cap;
+    static const u32 rate[] = { 460800000u, 537600000u, 614400000u, 691200000u, 768000000u };
+    u32 hz = rate[0], was = 0;
+    for (unsigned i = 0; i < sizeof rate / sizeof rate[0]; i++)
+        if (rate[i] / 1000000u <= (u32)mhz) hz = rate[i];
+    if (R_FAILED(clkrstInitialize())) return;
+    ClkrstSession sess;
+    if (R_SUCCEEDED(clkrstOpenSession(&sess, PcvModuleId_GPU, 3))) {
+        clkrstGetClockRate(&sess, &was);
+        if (was != hz) {
+            const Result rc = clkrstSetClockRate(&sess, hz);
+            u32 is = 0;
+            clkrstGetClockRate(&sess, &is);
+            nx_log("clocks: GPU %u -> %u MHz (asked %d, allowed now %d, rc=%#x)\n",
+                   was / 1000000u, is / 1000000u, s_gpu_want, cap, rc);
+        }
+        clkrstCloseSession(&sess);
+    }
+    clkrstExit();
+}
+
+/* The official speed again, when the title ends. */
+void nx_system_clocks_end(void)
+{
+    if (s_gpu_want <= 460) return;
+    s_gpu_want = 460;
+    ClkrstSession sess;
+    if (appletGetOperationMode() != AppletOperationMode_Handheld || R_FAILED(clkrstInitialize())) return;
+    if (R_SUCCEEDED(clkrstOpenSession(&sess, PcvModuleId_GPU, 3))) {
+        clkrstSetClockRate(&sess, 460800000u);
+        clkrstCloseSession(&sess);
+    }
+    clkrstExit();
+}
+
 void nx_system_clocks(void)
 {
     static const struct { int mhz; u32 config; } known[] = {
@@ -76,7 +135,18 @@ void nx_system_clocks(void)
         { 460, 0x92220007u },
     };
     const char* e = getenv("DRK_GPU_MHZ");
-    const int want = (e && *e) ? atoi(e) : 460;
+    int want = (e && *e) ? atoi(e) : 460;
+    SetSysProductModel model = SetSysProductModel_Invalid;
+    if (R_SUCCEEDED(setsysInitialize())) {
+        setsysGetProductModel(&model);
+        setsysExit();
+    }
+    s_gpu_later_model = model == SetSysProductModel_Iowa || model == SetSysProductModel_Hoag || model == SetSysProductModel_Aula;
+    nx_log("system: model %d (%s)\n", (int)model, s_gpu_later_model ? "a later one: v2, Lite or OLED" : "the first");
+    if (want > 460) {
+        s_gpu_want = want;
+        want = 460;   /* (the profile, for its RAM speed; the GPU's own follows in nx_system_clocks_poll) */
+    }
     if (!want) {
         nx_log("clocks: DRK_GPU_MHZ=0 (leaving system clocks unchanged)\n");
         return;
@@ -136,6 +206,42 @@ bool nx_system_room(uint64_t size)
                (unsigned long long)(size >> 20));
     }
     return false;
+}
+
+int nx_pad_b(int start)
+{
+    static PadState pad;
+    if (start) {
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        padInitializeDefault(&pad);
+    }
+    padUpdate(&pad);
+    return !start && (padGetButtonsDown(&pad) & HidNpadButton_B) != 0;
+}
+
+static Mutex    s_poll_mu;
+static CondVar  s_poll_cv;
+static int      s_poll_waiting;
+static uint32_t s_poll_wakes;
+
+void nx_poll_wait(uint64_t us, uint32_t* seen)
+{
+    mutexLock(&s_poll_mu);
+    __atomic_add_fetch(&s_poll_waiting, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_poll_wakes, __ATOMIC_SEQ_CST) == *seen)
+        condvarWaitTimeout(&s_poll_cv, &s_poll_mu, us * 1000u);   /* (it holds the lock again, in time or not) */
+    *seen = __atomic_load_n(&s_poll_wakes, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&s_poll_waiting, 1, __ATOMIC_SEQ_CST);
+    mutexUnlock(&s_poll_mu);
+}
+
+void nx_poll_wake(void)
+{
+    __atomic_add_fetch(&s_poll_wakes, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&s_poll_waiting, __ATOMIC_SEQ_CST)) return;
+    mutexLock(&s_poll_mu);
+    condvarWakeAll(&s_poll_cv);
+    mutexUnlock(&s_poll_mu);
 }
 
 #endif /* __SWITCH__ */

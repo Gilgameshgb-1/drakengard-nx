@@ -165,6 +165,9 @@ enum {
     GPU_FORMAT_BC1_UNORM                = 71,   /* DXT1 */
     GPU_FORMAT_BC2_UNORM                = 74,   /* DXT3 */
     GPU_FORMAT_BC3_UNORM                = 77,   /* DXT5 */
+    GPU_FORMAT_BC1_UNORM_SRGB           = 72,   /* the same three, R, G and B decoded from sRGB */
+    GPU_FORMAT_BC2_UNORM_SRGB           = 75,
+    GPU_FORMAT_BC3_UNORM_SRGB           = 78,
     GPU_FORMAT_B5G6R5_UNORM             = 85,
     GPU_FORMAT_B5G5R5A1_UNORM           = 86,
     GPU_FORMAT_B8G8R8A8_UNORM           = 87,

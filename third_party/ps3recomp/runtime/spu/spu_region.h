@@ -48,6 +48,7 @@
 #elif defined(__aarch64__) && (defined(__clang__) || __GNUC__ >= 12) && defined(SPU_REGIONS_NEON) && \
       !defined(SPU_SCALAR_HELPERS) && !defined(PS3RECOMP_NO_SPU_REGIONS)
 #define SPU_REGIONS_OK 1
+#define SPR_NEON 1
 #include "spu_region_neon.h"
 #define SPR_VREG "+w"
 #endif
@@ -56,6 +57,14 @@
 typedef __m128i V;
 #define SPR_I  static inline __attribute__((always_inline))
 #define SPR_COLD static __attribute__((noinline, cold, unused))
+/* The exact forms, called from stretches that are hardly ever run. The usual convention keeps no whole vector over a
+ * call, so on AArch64 every value alive around such a stretch had its place in the frame, and was stored there on the
+ * way that does run too: a quarter of all instructions in MultiStream's mixer. With this one 8 to 23 are kept. */
+#if SPR_NEON
+#define SPR_COLD_KEEPS static __attribute__((noinline, cold, unused, aarch64_vector_pcs))
+#else
+#define SPR_COLD_KEEPS SPR_COLD
+#endif
 #define SPR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
 SPR_I V    spr_v(u128 a) { V v; memcpy(&v, &a, 16); return v; }
@@ -67,7 +76,11 @@ SPR_I V spr_c(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
     return _mm_setr_epi32((int)w0, (int)w1, (int)w2, (int)w3);
 }
 /* a scalar whose other lanes nothing reads */
+#if SPR_NEON
+SPR_I V spr_s(uint32_t w) { V v; __asm__("fmov %s0, %w1" : "=w"(v) : "r"(w)); return v; }
+#else
 SPR_I V spr_s(uint32_t w) { return _mm_cvtsi32_si128((int)w); }
+#endif
 /* lane k */
 #define spr_wk(a, k) ((uint32_t)_mm_extract_epi32((a), (k)))
 /* every lane the scalar */
@@ -80,6 +93,9 @@ SPR_I void spr_csr(uint32_t v) { __asm__ volatile("" ::: "memory"); _mm_setcsr(v
 
 /* ---- local store ---- */
 SPR_I V spr_bsw(V a) {
+#if SPR_NEON
+    return vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(a)));   /* a third of a table lookup's work */
+#endif
     return _mm_shuffle_epi8(a, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 }
 SPR_I V spr_ld(const uint8_t* ls, uint32_t a) {
@@ -113,16 +129,29 @@ SPR_I uint32_t spr_ldk(const uint8_t* ls, uint32_t q, uint32_t k) {
 static const _Alignas(16) char spr_rot_tab[16][16] = {
     SPR_ROW(0), SPR_ROW(1), SPR_ROW(2), SPR_ROW(3), SPR_ROW(4), SPR_ROW(5), SPR_ROW(6), SPR_ROW(7),
     SPR_ROW(8), SPR_ROW(9), SPR_ROW(10), SPR_ROW(11), SPR_ROW(12), SPR_ROW(13), SPR_ROW(14), SPR_ROW(15) };
+#if SPR_NEON
+SPR_I V spr_rotqby_n(V a, uint32_t n) {
+    return vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(a), vld1q_u8((const uint8_t*)spr_rot_tab[n & 15u])));
+}
+#else
 SPR_I V spr_rotqby_n(V a, uint32_t n) { return _mm_shuffle_epi8(a, _mm_load_si128((const __m128i*)spr_rot_tab[n & 15u])); }
+#endif
 SPR_I V spr_rotqby(V a, V b) { return spr_rotqby_n(a, spr_w0(b)); }
 
 /* ---- insert a byte/half/word/doubleword: shufb with a mask made by cbd/chd/cwd/cdd for address `a` ---- */
 static const _Alignas(16) uint32_t spr_wmask[4][4] = {
     { 0xFFFFFFFFu, 0, 0, 0 }, { 0, 0xFFFFFFFFu, 0, 0 }, { 0, 0, 0xFFFFFFFFu, 0 }, { 0, 0, 0, 0xFFFFFFFFu } };
 SPR_I V spr_insw(V val, V old, uint32_t a) {
+#if SPR_NEON
+    return vbslq_u32(vld1q_u32(spr_wmask[(a >> 2) & 3u]), vdupq_laneq_u32(val, 0), old);
+#endif
     return _mm_blendv_epi8(old, _mm_shuffle_epi32(val, 0), _mm_load_si128((const __m128i*)spr_wmask[(a >> 2) & 3u]));
 }
 SPR_I V spr_insd(V val, V old, uint32_t a) {
+#if SPR_NEON
+    const uint64x2_t o = vreinterpretq_u64_u32(old), d = vreinterpretq_u64_u32(val);
+    return vreinterpretq_u32_u64((a & 8u) ? vcombine_u64(vget_low_u64(o), vget_low_u64(d)) : vcombine_u64(vget_low_u64(d), vget_high_u64(o)));
+#endif
     const V k = (a & 8u) ? _mm_setr_epi32(0, 0, -1, -1) : _mm_setr_epi32(-1, -1, 0, 0);
     return _mm_blendv_epi8(old, _mm_shuffle_epi32(val, 0x44), k);
 }
@@ -141,7 +170,27 @@ SPR_I int spr_badc(V m) {
     const V k = _mm_set1_epi32((int)0xFF000000u);
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
 }
+/* What a group check asks: any lane of m, or any of the lanes l (a constant), at the limit. */
+#if SPR_NEON
+SPR_I uint32_t spr_most(V m, const int l) {
+    if (l == 1) return vgetq_lane_u32(m, 0);
+    if (l == 2 || l == 4 || l == 8) return vgetq_lane_u32(vdupq_laneq_u32(m, l == 2 ? 1 : l == 4 ? 2 : 3), 0);
+    if (l == 3) return vget_lane_u32(vpmax_u32(vget_low_u32(m), vget_low_u32(m)), 0);
+    if (l == 15) return vmaxvq_u32(m);
+    return vmaxvq_u32(vandq_u32(m, ((V){ l & 1 ? ~0u : 0u, l & 2 ? ~0u : 0u, l & 4 ? ~0u : 0u, l & 8 ? ~0u : 0u })));
+}
+/* (from 2^127 on, whose bits are one instruction to make: the exact forms look again, and a value that large is rare) */
+#define spr_badl(m, l)  (spr_most((m), (l)) >= 0xFE000000u)
+#define spr_badcl(m, l) (spr_most((m), (l)) >= 0xFF000000u)
+#else
+#define spr_badl(m, l)  (spr_bad(m) & (l))
+#define spr_badcl(m, l) (spr_badc(m) & (l))
+#endif
+#if SPR_NEON
+SPR_I V spr_canon(V r) { return vandq_u32(r, vtstq_u32(r, vdupq_n_u32(0x7FFFFFFFu))); }
+#else
 SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r); }
+#endif
 /* A value the C compiler knows nothing about. It takes floating point for IEEE's, denormals included: x * 1.0 and
  * x - 0.0 as x, x + (y & 496) as x where it sees that the mask leaves nothing, a compare and a select as minps/maxps --
  * and all of them differ here for a denormal pattern, which the SPU's arithmetic reads as zero and its selects and
@@ -155,21 +204,37 @@ SPR_I V spr_fm(V a, V b) { return spr_k(spr_i(_mm_mul_ps(spr_f(a), spr_f(b)))); 
 SPR_I V spr_fma(V a, V b, V c)  { return spr_k(spr_i(_mm_fmadd_ps(spr_f(a), spr_f(b), spr_f(c)))); }
 SPR_I V spr_fms(V a, V b, V c)  { return spr_k(spr_i(_mm_fmsub_ps(spr_f(a), spr_f(b), spr_f(c)))); }
 SPR_I V spr_fnms(V a, V b, V c) { return spr_k(spr_i(_mm_fnmadd_ps(spr_f(a), spr_f(b), spr_f(c)))); }
+/* where only word 0 of the result is read: half the work on a core whose vector units are 64 bits wide (Cortex-A57) */
+#if SPR_NEON
+#define SPR_F1(n, op) SPR_I V spr_##n##1(V a, V b) { V r; __asm__(op " %s0, %s1, %s2" : "=w"(r) : "w"(a), "w"(b)); return r; }
+#define SPR_T1(n, op) SPR_I V spr_##n##1(V a, V b, V c) { V r; __asm__(op " %s0, %s1, %s2, %s3" : "=w"(r) : "w"(a), "w"(b), "w"(c)); return r; }
+SPR_F1(fa, "fadd") SPR_F1(fs, "fsub") SPR_F1(fm, "fmul") SPR_F1(fcgt, "fcmgt") SPR_F1(fceq, "fcmeq")
+SPR_T1(fma, "fmadd") SPR_T1(fms, "fnmsub") SPR_T1(fnms, "fmsub")   /* a*b + c, a*b - c, c - a*b */
+#else
+#define spr_fa1 spr_fa
+#define spr_fs1 spr_fs
+#define spr_fm1 spr_fm
+#define spr_fcgt1 spr_fcgt
+#define spr_fceq1 spr_fceq
+#define spr_fma1 spr_fma
+#define spr_fms1 spr_fms
+#define spr_fnms1 spr_fnms
+#endif
 SPR_I V spr_abs(V a) { return _mm_and_si128(a, _mm_set1_epi32(0x7FFFFFFF)); }
 SPR_I V spr_fcgt(V a, V b)  { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fceq(V a, V b)  { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fcmgt(V a, V b) { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 SPR_I V spr_fcmeq(V a, V b) { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 /* the exact forms, any operand: the host's result where it is in range, integers in the other lanes */
-#define SPR_X2(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
+#define SPR_X2(name, expr) SPR_COLD_KEEPS V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_X3(name, expr) SPR_COLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
+#define SPR_X3(name, expr) SPR_COLD_KEEPS V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
+#define SPR_XC(name, expr) SPR_COLD_KEEPS V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
@@ -193,9 +258,9 @@ SPR_XC(fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 
 /* in a stretch that is computed again: each operation checked by itself, the exact form only where it is needed */
-#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b)) : r; }
-#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b, c)) : r; }
-#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_k(spr_x_##n(a, b)) : spr_##n(a, b); }
+#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_badl(spr_mag(r), 15)) ? spr_k(spr_x_##n(a, b)) : r; }
+#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_badl(spr_mag(r), 15)) ? spr_k(spr_x_##n(a, b, c)) : r; }
+#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badcl(spr_max(spr_mag(a), spr_mag(b)), 15)) ? spr_k(spr_x_##n(a, b)) : spr_##n(a, b); }
 SPR_R2(fa) SPR_R2(fs) SPR_R2(fm) SPR_R3(fma) SPR_R3(fms) SPR_R3(fnms) SPR_RC(fcgt) SPR_RC(fceq) SPR_RC(fcmgt) SPR_RC(fcmeq)
 
 /* ---- everything else: spu_helpers.h, which does not depend on the rounding mode ---- */
@@ -206,7 +271,7 @@ SPR_R2(fa) SPR_R2(fs) SPR_R2(fm) SPR_R3(fma) SPR_R3(fms) SPR_R3(fnms) SPR_RC(fcg
 #define SPR_HK(n) SPR_I V spr_##n(int i) { return spr_v(spu_##n(i)); }
 SPR_HK(il) SPR_HK(ila) SPR_HK(ilh) SPR_HK(ilhu) SPR_HK(fsmbi)
 SPR_HI(iohl)
-SPR_H3(addx) SPR_H3(bgx) SPR_H3(sfx) SPR_H3(cgx) SPR_H3(mpya) SPR_H3(mpyhha) SPR_H3(mpyhhau)
+SPR_H3(addx) SPR_H3(bgx) SPR_H3(sfx) SPR_H3(cgx) SPR_H3(mpyhha) SPR_H3(mpyhhau)
 SPR_I V spr_a(V a, V b)  { return _mm_add_epi32(a, b); }
 SPR_I V spr_sf(V a, V b) { return _mm_sub_epi32(b, a); }
 SPR_I V spr_and(V a, V b) { return _mm_and_si128(a, b); }
@@ -221,6 +286,9 @@ SPR_I V spr_eqv(V a, V b)  { return spr_not(_mm_xor_si128(a, b)); }
 SPR_I V spr_ceq(V a, V b)  { return _mm_cmpeq_epi32(a, b); }
 SPR_I V spr_cgt(V a, V b)  { return _mm_cmpgt_epi32(a, b); }
 SPR_I V spr_clgt(V a, V b) {
+#if SPR_NEON
+    return vcgtq_u32(a, b);
+#endif
     const V k = _mm_set1_epi32((int)0x80000000u);
     return _mm_cmpgt_epi32(_mm_xor_si128(a, k), _mm_xor_si128(b, k));
 }
@@ -236,14 +304,29 @@ SPR_I V spr_shli(V a, int i) { i &= 0x3F; return i > 31 ? _mm_setzero_si128() : 
 SPR_I V spr_rotmi(V a, int i) { i = (0 - i) & 0x3F; return i > 31 ? _mm_setzero_si128() : _mm_srli_epi32(a, i); }
 SPR_I V spr_rotmai(V a, int i) { i = (0 - i) & 0x3F; return _mm_srai_epi32(a, i > 31 ? 31 : i); }
 SPR_I V spr_roti(V a, int i) { i &= 31; return i ? _mm_or_si128(_mm_slli_epi32(a, i), _mm_srli_epi32(a, 32 - i)) : a; }
+#if SPR_NEON
+SPR_I V spr_selb(V a, V b, V c) { return vbslq_u32(c, b, a); }
+SPR_I V spr_selw(V a, V b, V c) { return vbslq_u32(c, b, a); }
+#else
 SPR_I V spr_selb(V a, V b, V c) { return _mm_or_si128(_mm_andnot_si128(c, a), _mm_and_si128(c, b)); }
 /* selb with a mask whose lanes are all ones or all zeros (a compare's result) */
 SPR_I V spr_selw(V a, V b, V c) { return spr_i(_mm_blendv_ps(spr_f(a), spr_f(b), spr_f(c))); }
+#endif
+#if SPR_NEON
+#define SPR_LO(a) vmovn_u32(a)                          /* each word's low half */
+SPR_I V spr_mpy(V a, V b)   { return vreinterpretq_u32_s32(vmull_s16(vreinterpret_s16_u16(SPR_LO(a)), vreinterpret_s16_u16(SPR_LO(b)))); }
+SPR_I V spr_mpyu(V a, V b)  { return vmull_u16(SPR_LO(a), SPR_LO(b)); }
+SPR_I V spr_mpyi(V a, int i)  { return vreinterpretq_u32_s32(vmull_s16(vreinterpret_s16_u16(SPR_LO(a)), vdup_n_s16((int16_t)i))); }
+SPR_I V spr_mpyui(V a, int i) { return vmull_u16(SPR_LO(a), vdup_n_u16((uint16_t)i)); }
+SPR_I V spr_mpya(V a, V b, V c) { return vreinterpretq_u32_s32(vmlal_s16(vreinterpretq_s32_u32(c), vreinterpret_s16_u16(SPR_LO(a)), vreinterpret_s16_u16(SPR_LO(b)))); }
+#else
+SPR_H3(mpya)
 SPR_I V spr_mpy(V a, V b)   { return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), b); }
 SPR_I V spr_mpyu(V a, V b)  { const V k = _mm_set1_epi32(0xFFFF); return _mm_mullo_epi32(_mm_and_si128(a, k), _mm_and_si128(b, k)); }
-SPR_I V spr_mpyh(V a, V b)  { return _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(a, 16), b), 16); }
 SPR_I V spr_mpyi(V a, int i) { return _mm_madd_epi16(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF)); }
 SPR_I V spr_mpyui(V a, int i) { return _mm_mullo_epi32(_mm_and_si128(a, _mm_set1_epi32(0xFFFF)), _mm_set1_epi32(i & 0xFFFF)); }
+#endif
+SPR_I V spr_mpyh(V a, V b)  { return _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(a, 16), b), 16); }
 SPR_I V spr_xsbh(V a) { return _mm_srai_epi16(_mm_slli_epi16(a, 8), 8); }
 SPR_I V spr_xshw(V a) { return _mm_srai_epi32(_mm_slli_epi32(a, 16), 16); }
 SPR_I V spr_ah(V a, V b)  { return _mm_add_epi16(a, b); }
@@ -262,7 +345,28 @@ SPR_H1(clz) SPR_H1(cntb) SPR_H1(gb) SPR_H1(gbh) SPR_H1(gbb) SPR_H1(frsqest) SPR_
 SPR_H1(xswd) SPR_H1(orx) SPR_H1(fsm) SPR_H1(fsmh) SPR_H1(fsmb)
 SPR_HI(sfhi) SPR_HI(clgtbi) SPR_HI(clgthi) SPR_HI(cgthi) SPR_HI(cgtbi)
 SPR_HI(andhi) SPR_HI(andbi) SPR_HI(orhi) SPR_HI(orbi) SPR_HI(xorhi) SPR_HI(xorbi)
+#if SPR_NEON
+/* The host's conversions, under the region's rounding (spu_regions.py sees to that). Between integers and a fixed point
+ * of 1 to 32 bits one instruction does it: csflt and cuflt truncate as the SPU does, cflts and cfltu truncate and
+ * saturate. A biased exponent of 255 is a large number to the SPU and may be a NaN here, which would give 0: such a
+ * word is made FLT_MAX of its sign first, which saturates too (at 2^1 and more). Other scales: spu_helpers.h. */
+SPR_I V spr_fin(V a) { return vminq_u32(vreinterpretq_u32_s32(vminq_s32(vreinterpretq_s32_u32(a), vdupq_n_s32(0x7F7FFFFF))), vdupq_n_u32(0xFF7FFFFFu)); }
+#define SPR_BITS(n) ((n) >= 1 && (n) <= 32 ? (n) : 1)
+#define spr_csflt(a, i) ((i) == 155 ? spr_k(vreinterpretq_u32_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(a)))) : \
+    155 - (i) >= 1 && 155 - (i) <= 32 ? spr_k(vreinterpretq_u32_f32(vcvtq_n_f32_s32(vreinterpretq_s32_u32(a), SPR_BITS(155 - (i))))) : \
+    spr_v(spu_csflt(spr_u(a), (i))))
+#define spr_cuflt(a, i) ((i) == 155 ? spr_k(vreinterpretq_u32_f32(vcvtq_f32_u32(a))) : \
+    155 - (i) >= 1 && 155 - (i) <= 32 ? spr_k(vreinterpretq_u32_f32(vcvtq_n_f32_u32((a), SPR_BITS(155 - (i))))) : \
+    spr_v(spu_cuflt(spr_u(a), (i))))
+#define spr_cflts(a, i) ((i) == 173 ? vreinterpretq_u32_s32(vcvtq_s32_f32(spr_f(spr_k(spr_fin(a))))) : \
+    173 - (i) >= 1 && 173 - (i) <= 32 ? vreinterpretq_u32_s32(vcvtq_n_s32_f32(spr_f(spr_k(spr_fin(a))), SPR_BITS(173 - (i)))) : \
+    spr_v(spu_cflts(spr_u(a), (i))))
+#define spr_cfltu(a, i) ((i) == 173 ? vcvtq_u32_f32(spr_f(spr_k(spr_fin(a)))) : \
+    173 - (i) >= 1 && 173 - (i) <= 32 ? vcvtq_n_u32_f32(spr_f(spr_k(spr_fin(a))), SPR_BITS(173 - (i))) : \
+    spr_v(spu_cfltu(spr_u(a), (i))))
+#else
 SPR_HI(cflts) SPR_HI(cfltu) SPR_HI(csflt) SPR_HI(cuflt)
+#endif
 SPR_HI(shlhi) SPR_HI(rothi) SPR_HI(rotmhi) SPR_HI(rotmahi) SPR_HI(shlqbyi) SPR_HI(rotqbyi) SPR_HI(shlqbii) SPR_HI(rotqbii)
 SPR_HI(rothmi) SPR_HI(rotqmbii) SPR_HI(rotqmbyi) SPR_HI(cbd) SPR_HI(chd) SPR_HI(cwd) SPR_HI(cdd)
 SPR_H3(shufb) SPR_H1(fesd)
@@ -272,7 +376,33 @@ SPR_H3(shufb) SPR_H1(fesd)
 #define SPR_D3(n) SPR_COLD V spr_##n(uint32_t csr, V a, V b, V c) { spr_csr(csr); const V r = spr_v(spu_##n(spr_u(a), spr_u(b), spr_u(c))); spr_csr(SPR_CSR_RZ); return r; }
 SPR_D1(frds) SPR_D2(dfa) SPR_D2(dfs) SPR_D2(dfm) SPR_D3(dfma) SPR_D3(dfms) SPR_D3(dfnms) SPR_D3(dfnma)
 
+/* ---- words from one vector or two, by constant numbers ---- */
+#if SPR_NEON
+SPR_I V spr_yzx(V a) { V r = vextq_u32(a, a, 1); return vcopyq_laneq_u32(r, 2, a, 0); }      /* lanes 1 2 0, the last is not read */
+SPR_I V spr_zxy(V a) { V r = vextq_u32(a, a, 3); return vcopyq_laneq_u32(r, 0, a, 2); }      /* lanes 2 0 1 */
+#else
+SPR_I V spr_yzx(V a) { return _mm_shuffle_epi32(a, 0xC9); }
+SPR_I V spr_zxy(V a) { return _mm_shuffle_epi32(a, 0xD2); }
+#endif
+
 /* ---- one lane, as an integer ---- */
+/* frest, frsqest and fi of word 0, whose integer steps are shorter than a vector's (spu_helpers.h has what they do) */
+SPR_I uint32_t spr_frest1(uint32_t a) {
+    const uint32_t e = (a >> 23) & 0xFFu;
+    const uint32_t r = !e ? 255u : e >= 253u ? 0u : 253u - e;
+    return (a & 0x80000000u) | r << 23 | spu_frest_fraction_lut[(a >> 18) & 0x1Fu];
+}
+SPR_I uint32_t spr_frsqest1(uint32_t a) {
+    const uint32_t e = (a >> 23) & 0xFFu;
+    return (!e ? 0xFFu : 190u - (e + 1u) / 2u) << 23 | spu_frsqest_fraction_lut[(a >> 18) & 0x3Fu];
+}
+SPR_I uint32_t spr_fi1(uint32_t y, uint32_t est) {
+    uint32_t e = (est >> 23) & 0xFFu;
+    uint64_t m = ((uint64_t)(0x2000u | ((est >> 10) & 0x1FFFu)) << 19) - (uint64_t)((est & 0x3FFu) * (y & 0x7FFFFu));
+    if (!e) return 0;
+    if (SPR_UNLIKELY(!(m >> 32))) { m <<= 1; if (!--e) return 0; }
+    return (est & 0x80000000u) | e << 23 | ((uint32_t)(m >> 9) & 0x7FFFFFu);
+}
 SPR_I uint32_t spr_b(int c) { return 0u - (uint32_t)c; }
 SPR_I uint32_t spr_shl1(uint32_t a, uint32_t n) { n &= 0x3F; return n > 31 ? 0 : a << n; }
 SPR_I uint32_t spr_rot1(uint32_t a, uint32_t n) { n &= 31; return n ? a << n | a >> (32 - n) : a; }

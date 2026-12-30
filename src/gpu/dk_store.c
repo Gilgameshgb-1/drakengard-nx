@@ -8,7 +8,7 @@
 #include <unistd.h>
 
 #define NAME 24
-#define SLOTS (1u << 16)
+#define SLOTS (1u << 17)
 #define MOST_FILES (SLOTS / 4 * 3)
 #define MAGIC 0x4B505344u          /* "DSPK" */
 #define IDX_MAGIC 0x58495344u      /* "DSIX" */
@@ -20,7 +20,7 @@ typedef struct { uint32_t magic, count; uint64_t pak_size; } IdxHead;
 typedef struct { char name[NAME]; uint32_t off, n; uint64_t sum; } IdxEnt;
 
 static Ent s_ent[MOST_FILES];
-static uint16_t s_slot[SLOTS];     /* 1 + the entry */
+static uint32_t s_slot[SLOTS];     /* 1 + the entry */
 static unsigned s_n;
 static size_t s_bytes;
 static char s_path[640];
@@ -58,7 +58,7 @@ static int put(const char *name, const uint8_t *p, uint32_t off, size_t n, uint6
     e->off = off;
     e->n = (uint32_t)n;
     e->sum = sum;
-    s_slot[i] = (uint16_t)++s_n;
+    s_slot[i] = (uint32_t)++s_n;
     s_bytes += n;
     return 1;
 }
@@ -84,6 +84,36 @@ static void save_idx(uint64_t pak_size)
     fclose(fi);
 }
 
+/* The index's entries, if it was made for this pack or for its beginning: the size it was made for, else 0 and nothing is
+ * taken from it. The pack's own record has to agree with the last entry, so that another pack's index is not believed. */
+static size_t load_idx(FILE *f, size_t total)
+{
+    FILE *fi = fopen(s_idx_path, "rb");
+    if (!fi) return 0;
+    size_t made_for = 0;
+    IdxEnt *buf = NULL;
+    IdxHead h;
+    if (fread(&h, 1, sizeof h, fi) == sizeof h && h.magic == IDX_MAGIC && h.pak_size <= total &&
+        h.count && h.count <= MOST_FILES && (buf = (IdxEnt *)malloc((size_t)h.count * sizeof(IdxEnt))) != NULL &&
+        fread(buf, sizeof(IdxEnt), h.count, fi) == h.count) {
+        unsigned i = 0;
+        while (i < h.count && memchr(buf[i].name, 0, NAME) && buf[i].off >= sizeof k_head + sizeof(Rec) &&
+               buf[i].off <= h.pak_size && buf[i].n <= h.pak_size - buf[i].off) i++;
+        const IdxEnt *l = &buf[h.count - 1];
+        Rec r;
+        if (i == h.count && fseek(f, (long)(l->off - sizeof r), SEEK_SET) == 0 && fread(&r, 1, sizeof r, f) == sizeof r &&
+            r.magic == MAGIC && r.size == l->n && r.sum == l->sum && !memcmp(r.name, l->name, NAME)) {
+            pthread_rwlock_wrlock(&s_lk);
+            for (i = 0; i < h.count; i++) put(buf[i].name, NULL, buf[i].off, buf[i].n, buf[i].sum);
+            pthread_rwlock_unlock(&s_lk);
+            made_for = (size_t)h.pak_size;
+        }
+    }
+    free(buf);
+    fclose(fi);
+    return made_for;
+}
+
 void dks_open(const char *dir)
 {
     if (s_opened) return;
@@ -103,45 +133,25 @@ void dks_open(const char *dir)
     }
     const size_t total = (size_t)size;
     size_t at = sizeof k_head;
-    int from_idx = 0;
-    /* Fast path: load shaders.idx in one fread (~20 ms vs 9 s FAT32 scan). */
-    FILE *fi = fopen(s_idx_path, "rb");
-    if (fi) {
-        IdxHead h;
-        if (fread(&h, 1, sizeof h, fi) == sizeof h && h.magic == IDX_MAGIC &&
-            h.pak_size == (uint64_t)total && h.count <= MOST_FILES) {
-            IdxEnt *buf = (IdxEnt *)malloc((size_t)h.count * sizeof(IdxEnt));
-            if (buf && fread(buf, sizeof(IdxEnt), h.count, fi) == h.count) {
-                pthread_rwlock_wrlock(&s_lk);
-                for (unsigned i = 0; i < h.count; i++) {
-                    buf[i].name[NAME - 1] = 0;
-                    put(buf[i].name, NULL, buf[i].off, buf[i].n, buf[i].sum);
-                }
-                pthread_rwlock_unlock(&s_lk);
-                at = total;
-                from_idx = 1;
-            }
-            free(buf);
-        }
-        fclose(fi);
+    /* Fast path: load shaders.idx in one fread (~20 ms vs 9 s FAT32 scan). It may have been made for a shorter pack:
+     * records are only ever added, so those after that size are all that is left to scan. */
+    const size_t indexed = load_idx(f, total);
+    if (indexed) at = indexed;
+    pthread_rwlock_wrlock(&s_lk);
+    while (at + sizeof(Rec) <= total) {
+        Rec r;
+        if (fseek(f, (long)at, SEEK_SET) != 0 || fread(&r, 1, sizeof r, f) != sizeof r) break;
+        if (r.magic != MAGIC || r.size > total - at - sizeof r || !memchr(r.name, 0, NAME)) break;
+        put(r.name, NULL, (uint32_t)(at + sizeof r), r.size, r.sum);
+        at += sizeof r + r.size;
     }
-    if (!from_idx) {
-        pthread_rwlock_wrlock(&s_lk);
-        while (at + sizeof(Rec) <= total) {
-            Rec r;
-            if (fseek(f, (long)at, SEEK_SET) != 0 || fread(&r, 1, sizeof r, f) != sizeof r) break;
-            if (r.magic != MAGIC || r.size > total - at - sizeof r || !memchr(r.name, 0, NAME)) break;
-            put(r.name, NULL, (uint32_t)(at + sizeof r), r.size, r.sum);
-            at += sizeof r + r.size;
-        }
-        pthread_rwlock_unlock(&s_lk);
-        if (at == total && s_n > 0) save_idx((uint64_t)total);
-    }
+    pthread_rwlock_unlock(&s_lk);
+    if (at != indexed && s_n > 0) save_idx((uint64_t)at);   /* up to the last whole record */
     s_file = f;
     s_written = s_n;
     s_end = (long)at;
     printf("[dk] shaders.pak indexed %u records (%.1f MiB on disk, %s)\n",
-           s_n, (double)s_bytes / 1048576.0, from_idx ? "fast idx" : "scanned");
+           s_n, (double)s_bytes / 1048576.0, !indexed ? "scanned" : at == indexed ? "fast idx" : "fast idx, its end scanned");
     if (at < total) printf("[dk] shaders.pak: %u bytes at its end are not whole records: written over\n", (unsigned)(total - at));
 }
 

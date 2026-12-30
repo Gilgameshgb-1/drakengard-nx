@@ -1048,6 +1048,190 @@ static void spu_task_ls_put(uint8_t* ls)
     }
 }
 
+/* SPU_LS_KEEP (on unless 0): a pool task's context is one that ran the same program before, with the program still in its
+ * local store. Only what the program can write is put back: its writable segments and its zeroed data. A task cost a
+ * clear of the whole quarter megabyte and a copy of its program otherwise, whatever it did itself, and a hard hit in
+ * Drakengard 3 starts hundreds of PhysX tasks a frame. What lies outside the program (its stack, buffers it fetches) is
+ * what the last run of it left there, as on the machine itself; the SPURS kernel's 0 to 0x3000 is cleared, as before.
+ * A program that writes into its own read-only parts is found out by comparing them after its first runs and every
+ * 256th, and is loaded whole from then on. */
+#define KEEP_IMAGES 64
+#define KEEP_CTXS   48
+#define KEEP_RANGES 24
+typedef struct spu_keep_range { uint32_t at, from, file, mem; } spu_keep_range;
+typedef struct spu_keep_ctx { struct spu_keep_ctx* next; spu_context* c; int fresh; } spu_keep_ctx;
+typedef struct spu_keep_image {
+    const uint8_t* image; size_t size;
+    uint32_t entry;
+    int whole;                                  /* loaded whole each time */
+    unsigned runs;
+    int nput, nsame;
+    spu_keep_range put[KEEP_RANGES], same[KEEP_RANGES];
+    spu_keep_ctx* idle;
+} spu_keep_image;
+static spu_keep_image s_keep[KEEP_IMAGES];
+static int s_keep_n, s_keep_ctxs;
+static volatile LONG s_keep_lock;
+static void keep_lock(void) { while (InterlockedExchange(&s_keep_lock, 1)) Sleep(0); }
+static void keep_unlock(void) { InterlockedExchange(&s_keep_lock, 0); }
+
+static int spu_keep_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SPU_LS_KEEP"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+static int keep_add(spu_keep_range* list, int* n, uint32_t at, uint32_t from, uint32_t file, uint32_t mem)
+{
+    if (!mem) return 1;
+    if (*n >= KEEP_RANGES) return 0;
+    list[(*n)++] = (spu_keep_range){ at, from, file, mem };
+    return 1;
+}
+
+/* What of a program has to be put back, and what stays (checked). 0: all of it, each time. */
+static int keep_plan(spu_keep_image* k)
+{
+    const uint8_t* const im = k->image;
+    const size_t size = k->size;
+    if (size < 0x34 || memcmp(im, "\x7F" "ELF\x01\x02", 6)) return 0;
+    k->entry = rd_be32(im + 0x18);
+    const uint32_t phoff = rd_be32(im + 0x1C), shoff = rd_be32(im + 0x20);
+    uint32_t phsz = rd_be16(im + 0x2A), shsz = rd_be16(im + 0x2E);
+    const uint32_t phn = rd_be16(im + 0x2C), shn = rd_be16(im + 0x30);
+    if (phsz < 0x20) phsz = 0x20;
+    struct { uint32_t off, at, file, mem, fl; } seg[KEEP_RANGES];
+    int n = 0;
+    for (uint32_t i = 0; i < phn; i++) {
+        const size_t po = (size_t)phoff + (size_t)i * phsz;
+        if (po + 0x20 > size) break;
+        const uint8_t* const ph = im + po;
+        if (rd_be32(ph) != 1) continue;
+        if (n >= KEEP_RANGES) return 0;
+        seg[n].off = rd_be32(ph + 0x04); seg[n].at = rd_be32(ph + 0x08);
+        seg[n].file = rd_be32(ph + 0x10); seg[n].mem = rd_be32(ph + 0x14); seg[n].fl = rd_be32(ph + 0x18);
+        if ((uint64_t)seg[n].at + seg[n].mem > SPU_LS_SIZE || (uint64_t)seg[n].off + seg[n].file > size || seg[n].file > seg[n].mem) return 0;
+        n++;
+    }
+    for (int i = 0; i < n; i++) {
+        int over = 0;   /* overlays share their place: the last one's bytes were there at the start */
+        for (int j = 0; j < n; j++)
+            if (j != i && seg[i].at < seg[j].at + seg[j].mem && seg[j].at < seg[i].at + seg[i].mem) over = 1;
+        const int writable = (seg[i].fl & 2) != 0;
+        if (!over && !writable) {
+            if (!keep_add(k->same, &k->nsame, seg[i].at, seg[i].off, seg[i].file, seg[i].file)) return 0;
+            if (!keep_add(k->put, &k->nput, seg[i].at + seg[i].file, 0, 0, seg[i].mem - seg[i].file)) return 0;
+            continue;
+        }
+        if (!over && (seg[i].fl & 1) && shn && shsz >= 0x28 && (uint64_t)shoff + (uint64_t)shn * shsz <= size) {
+            /* One segment for code and data: its sections say which is which. What none of them covers is put back. */
+            uint32_t at = seg[i].at, end = seg[i].at + seg[i].file;
+            int ok = 1;
+            while (at < end && ok) {
+                uint32_t best = end, len = 0;   /* the next read-only section from `at` on */
+                for (uint32_t q = 0; q < shn; q++) {
+                    const uint8_t* const sh = im + shoff + (size_t)q * shsz;
+                    const uint32_t type = rd_be32(sh + 0x04), fl = rd_be32(sh + 0x08), a = rd_be32(sh + 0x0C), l = rd_be32(sh + 0x14);
+                    if (type != 1 || !(fl & 2) || (fl & 1) || !l || a < at || a >= best || (uint64_t)a + l > end) continue;
+                    best = a; len = l;
+                }
+                ok = keep_add(k->put, &k->nput, at, seg[i].off + (at - seg[i].at), best - at, best - at) &&
+                     keep_add(k->same, &k->nsame, best, seg[i].off + (best - seg[i].at), len, len);
+                at = best + len;
+            }
+            if (!ok || !keep_add(k->put, &k->nput, end, 0, 0, seg[i].mem - seg[i].file)) return 0;
+            continue;
+        }
+        if (!keep_add(k->put, &k->nput, seg[i].at, seg[i].off, seg[i].file, seg[i].mem)) return 0;
+    }
+    return k->nsame > 0;
+}
+
+/* A context for a task, its program loaded; NULL: none here (the caller has its own way). */
+static spu_keep_ctx* spu_keep_take(const uint8_t* image, size_t size, uint32_t* entry, spu_keep_image** of)
+{
+    spu_keep_image* k = NULL;
+    spu_keep_ctx* x = NULL;
+    keep_lock();
+    for (int i = 0; i < s_keep_n && !k; i++) if (s_keep[i].image == image && s_keep[i].size == size) k = &s_keep[i];
+    if (!k && s_keep_n < KEEP_IMAGES) {
+        k = &s_keep[s_keep_n];
+        memset(k, 0, sizeof *k);
+        k->image = image; k->size = size;
+        k->whole = !keep_plan(k);
+        s_keep_n++;
+        uint32_t back = 0, stay = 0;
+        for (int i = 0; i < k->nput; i++) back += k->put[i].mem;
+        for (int i = 0; i < k->nsame; i++) stay += k->same[i].mem;
+        fprintf(stderr, "[spu-keep] program 0x%08X: %s (%u bytes put back for a task, %u stay)\n",
+                vm_base ? (uint32_t)(image - vm_base) : 0u, k->whole ? "loaded whole each time" : "stays loaded", back, stay);
+    }
+    if (k) {
+        x = k->idle;
+        if (x) k->idle = x->next;
+        k->runs++;
+    }
+    const int make = k && !x && s_keep_ctxs < KEEP_CTXS;
+    if (make) s_keep_ctxs++;
+    keep_unlock();
+    if (!k) return NULL;
+    if (make) {
+        x = (spu_keep_ctx*)calloc(1, sizeof *x);
+#ifdef _WIN32
+        if (x) x->c = (spu_context*)_aligned_malloc(sizeof *x->c, 128);
+#else
+        void* p = NULL;
+        if (x && posix_memalign(&p, 128, sizeof *x->c) == 0) x->c = (spu_context*)p;
+#endif
+        if (!x || !x->c) {
+            free(x);
+            keep_lock(); s_keep_ctxs--; keep_unlock();
+            return NULL;
+        }
+        memset(x->c, 0, sizeof *x->c);
+        x->fresh = 1;
+    }
+    if (!x) return NULL;
+    uint8_t* const ls = x->c->ls_store;
+    if (x->fresh || k->whole) {
+        if (!x->fresh) memset(ls, 0, SPU_LS_SIZE);
+        if (!spu_elf_load_to_ls(image, size, ls, entry)) {
+            keep_lock(); x->next = k->idle; k->idle = x; keep_unlock();
+            return NULL;
+        }
+        x->fresh = 0;
+    } else {
+        memset(ls, 0, 0x3000);
+        for (int i = 0; i < k->nput; i++) {
+            const spu_keep_range* const g = &k->put[i];
+            if (g->file) memcpy(ls + g->at, image + g->from, g->file);
+            if (g->mem > g->file) memset(ls + g->at + g->file, 0, g->mem - g->file);
+        }
+        for (int i = 0; i < k->nsame && k->same[i].at < 0x3000; i++)
+            if (k->same[i].at < 0x3000) memcpy(ls + k->same[i].at, image + k->same[i].from, k->same[i].file);
+        *entry = k->entry;
+    }
+    *of = k;
+    return x;
+}
+
+static void spu_keep_back(spu_keep_image* k, spu_keep_ctx* x)
+{
+    if (!k->whole && (k->runs <= 64 || (k->runs & 255) == 0))
+        for (int i = 0; i < k->nsame; i++)
+            if (memcmp(x->c->ls_store + k->same[i].at, k->image + k->same[i].from, k->same[i].file)) {
+                k->whole = 1;
+                fprintf(stderr, "[spu-keep] program 0x%08X wrote into its own part at 0x%05X: loaded whole from now on\n",
+                        vm_base ? (uint32_t)(k->image - vm_base) : 0u, k->same[i].at);
+                break;
+            }
+    keep_lock();
+    x->next = k->idle;
+    k->idle = x;
+    keep_unlock();
+}
+
 /* PS3_FTRACE: this host thread's number in the timeline. */
 #ifdef _WIN32
 static __declspec(thread) uint32_t t_spu_ft_no;
@@ -1075,6 +1259,10 @@ static void spu_async_run(spu_async_job* j)
     if (spu_persist_ls_enabled() && j->taskset_ea && j->image_id != spu_cri_image())
         ts_slot = ts_ls_get(j->taskset_ea, j->taskid);
     uint8_t* ls;
+    spu_keep_ctx* keep = NULL;                  /* the context with this program in it, */
+    spu_keep_image* keep_of = NULL;             /* and this thread's own meanwhile      */
+    spu_context* ctx_own = NULL;
+    uint32_t keep_entry = 0;
     if (ts_slot) {
 #ifdef _WIN32
         AcquireSRWLockExclusive(&ts_slot->lock);   /* serialize this taskset */
@@ -1087,14 +1275,19 @@ static void spu_async_run(spu_async_job* j)
             fprintf(stderr, "[persist-ls] taskset=0x%08X task=%u image=%d %s\n",
                     j->taskset_ea, j->taskid, j->image_id,
                     ts_slot->loaded ? "REUSE (state retained)" : "first load"); fflush(stderr); }
+    } else if (t_spu_pool_thread && j->image_id != spu_cri_image() && spu_keep_on() &&
+               (keep = spu_keep_take(j->image, j->image_size, &keep_entry, &keep_of)) != NULL) {
+        ctx_own = t_spu_ctx;
+        t_spu_ctx = keep->c;
+        ls = keep->c->ls_store;
     } else {
         ls = spu_task_ls_get();
     }
     if (ls) {
-        uint32_t entry = 0;
+        uint32_t entry = keep_entry;
         /* Load the image only on a taskset's FIRST task (or every dispatch when
          * not persisting) -- reusing preserves the prior task's LS state. */
-        int loaded = (ts_slot && ts_slot->loaded)
+        int loaded = (ts_slot && ts_slot->loaded) || keep
                    ? 1
                    : (did_load = 1, spu_elf_load_to_ls(j->image, j->image_size, ls, &entry));
         if (ts_slot && did_load && loaded) ts_slot->loaded = 1;
@@ -1241,7 +1434,7 @@ static void spu_async_run(spu_async_job* j)
              * timing bug, fix = defer/re-dispatch on signal); if it still loops on
              * a null base, the buffer is never filled (=> an audio HLE gap). */
             if (j->image_id != spu_cri_image()) {
-                const char* d = getenv("LBP_TASK_DELAY");
+                const char* d = ps3_env_once("LBP_TASK_DELAY");
                 if (d && *d) {
 #ifdef _WIN32
                     Sleep((unsigned)(atoi(d) * 1000));
@@ -1258,7 +1451,7 @@ static void spu_async_run(spu_async_job* j)
              * Planting it makes the mixer read the real FMOD control block
              * (0x0094F5xx) and the EventFlag handshake completes. Default ON;
              * LBP_NO_TASKSET restores the old direct-dispatch for comparison. */
-            if (j->image_id != spu_cri_image() && !getenv("LBP_NO_TASKSET")) {
+            if (j->image_id != spu_cri_image() && !ps3_env_once("LBP_NO_TASKSET")) {
                 extern uint64_t spurs_pm_build_context(uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
                 /* Use the taskset+taskid captured for THIS job at dispatch (not the
                  * globals, which the next CreateTask clobbers -- the race that made
@@ -1360,7 +1553,7 @@ static void spu_async_run(spu_async_job* j)
             const uint64_t t_entry = j->t_submit ? spu_wl_now_ns() : 0;
             /* The local store is not read after this run (no persistent slot,
              * no dump, not the cri task's resume loop): skip copying it out. */
-            g_spu_job_ls_discard = !ts_slot && j->image_id != spu_cri_image() && !getenv("SPU_LS_DUMP");
+            g_spu_job_ls_discard = !ts_slot && j->image_id != spu_cri_image() && !ps3_env_once("SPU_LS_DUMP");
             int32_t rc = t_spu_ctx && ls == t_spu_ctx->ls_store && j->image_id != spu_cri_image()
                        ? spu_run_lifted_job_on(t_spu_ctx, j->fn, ls, j->args_ea, j->image_id,
                                                1, j->have_r3 ? j->r3 : 0, 0)
@@ -1439,7 +1632,12 @@ static void spu_async_run(spu_async_job* j)
         }
         /* Persistent LS is retained in its taskset slot for the next task; a
          * per-dispatch LS is freed. */
-        if (!ts_slot) spu_task_ls_put(ls);
+        if (keep) {
+            t_spu_ctx = ctx_own;
+            spu_keep_back(keep_of, keep);
+        } else if (!ts_slot) {
+            spu_task_ls_put(ls);
+        }
     }
     if (t_ran && PS3_FT_ON())
         ps3_ft_span(PS3_FT_TASK_AFTER, spu_ft_thread(), ft_img, ft_task, t_ran, spu_wl_now_ns());

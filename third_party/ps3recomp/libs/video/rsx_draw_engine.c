@@ -154,6 +154,7 @@ typedef struct {
     u32 feedback;           /* the backend's last own-target copy of it, or 0 */
     u64 feedback_pass;      /* g.pass_serial that copy may still be shared in, or 0 */
     u32 feedback_alpha;     /* g.frames + 1 while that copy's alpha is the target's, or 0 */
+    u32 live_alpha;         /* g.frames + 1 while draws can read its own alpha without a new barrier, or 0 */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
 
@@ -995,6 +996,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->feedback = 0;        /* the backend's copy was of the old target */
     s->feedback_pass = 0;
     s->feedback_alpha = 0;
+    s->live_alpha = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
@@ -2718,7 +2720,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         }
         const u32 hash_period =
 #ifdef __SWITCH__
-            ((fmt & 0x9Fu) >= 0x86u && (fmt & 0x9Fu) <= 0x88u) ? 32u : 1u;
+            ((fmt & 0x9Fu) >= 0x86u && (fmt & 0x9Fu) <= 0x88u && !g_rsx_capture_on) ? 32u : 1u;
 #else
             1u;
 #endif
@@ -2934,6 +2936,7 @@ static u32 s_unit_rev;       /* counts the decodes */
 static u32 s_units_on;       /* the units switched on, as of eng_units */
 
 static u32 eng_unit_texel_ops(const rsx_dsp_texture* t);
+static void eng_unit_native(const rsx_dsp_texture* t, eng_unit* n);
 
 static void eng_unit_decode(u32 u)
 {
@@ -2973,6 +2976,7 @@ static void eng_unit_decode(u32 u)
     }
     n->unnorm = (t->format & RSX_TEX_FMT_UNNORM) && t->width && t->height;
     n->texel_ops = eng_unit_texel_ops(t);
+    eng_unit_native(t, n);
     n->video = (t->format & 0x9Fu) == 0x81u && t->width >= 256;
 }
 
@@ -3124,6 +3128,41 @@ static u32 eng_unit_texel_ops(const rsx_dsp_texture* t)
     }
     if (!gamma && !expand) return 0;
     return gamma | (expand << 4) | (wide ? 0x100u : 0u);
+}
+
+/* What the backend's texture unit does for a unit instead of its program:
+ *  - the sRGB decode of R, G and B (one lookup in hardware; written out it is
+ *    a power for each channel of each colour texture, and Unreal Engine 3
+ *    sets it on all of them), where the crossbar keeps the colour channels
+ *    among themselves and alpha apart: it comes after the decode there, and
+ *    before it in eng_unit_texel_ops's version;
+ *  - a D24S8 shadow map's comparison (one filtered lookup for four fetches).
+ * RSX_NATIVE_GAMMA=0 and RSX_NATIVE_SHADOW=0 leave them to the program. */
+static u32 s_native_allow = ~0u;
+static void eng_unit_native(const rsx_dsp_texture* t, eng_unit* n)
+{
+    if (s_native_allow == ~0u) {
+        const char* a = getenv("RSX_NATIVE_GAMMA"); const char* b = getenv("RSX_NATIVE_SHADOW");
+        s_native_allow = (a && a[0] == '0' ? 0u : RSX_BE_NATIVE_SRGB) | (b && b[0] == '0' ? 0u : RSX_BE_NATIVE_SHADOW);
+    }
+    const u32 can = g.be ? g.be->native_units & s_native_allow : 0u;
+    n->samp.srgb = n->samp.compare = 0;
+    if ((can & RSX_BE_NATIVE_SRGB) && (n->texel_ops & 0xFu) == 7u &&
+        (n->base_fmt == 0x85u || n->base_fmt == 0x9Eu || n->compressed)) {
+        u8 sel[4];   /* A, R, G, B */
+        rsx_texture_component_remap(t->remap & 0xFFFFu, t->format & 0x9Fu, sel);
+        if (sel[0] > 2u && sel[1] != 3u && sel[2] != 3u && sel[3] != 3u) {
+            n->samp.srgb = 1;
+            n->texel_ops &= ~0xFu;
+            if (!(n->texel_ops & 0xFFu)) n->texel_ops = 0;
+        }
+    }
+    if ((can & RSX_BE_NATIVE_SHADOW) && n->base_fmt == RSX_TEX_FMT_DEPTH24_D8 &&
+        (n->shadow == 1u || n->shadow == 3u || n->shadow == 4u || n->shadow == 6u)) {
+        static const u8 flip[8] = { 0, 4, 0, 6, 1, 0, 3, 0 };   /* "texel FUNC reference" the other way round */
+        n->samp.compare = flip[n->shadow];
+        n->shadow |= RSX_FP_SHADOW_SAMPLER;
+    }
 }
 
 /* A fragment program's identity across draws: its structure without the
@@ -3877,12 +3916,17 @@ static void eng_fence_land(void* arg)
     pj_broadcast(&s_fence_cv);
     pj_unlock(&s_fence_mu);
 }
+/* Called with 1 before the walker waits for a held query fence and with 0 after: the backend sends the GPU what is
+ * recorded so far, or the GPU would run dry during the wait. */
+void (*g_rsx_fence_wait_hook)(int waiting);
 static void eng_fence_drain(void)
 {
     if (!__atomic_load_n(&g_rsx_qfence.pending, __ATOMIC_ACQUIRE)) return;
+    if (g_rsx_fence_wait_hook) g_rsx_fence_wait_hook(1);
     pj_lock(&s_fence_mu);
     while (__atomic_load_n(&g_rsx_qfence.pending, __ATOMIC_ACQUIRE)) pj_wait(&s_fence_cv, &s_fence_mu);
     pj_unlock(&s_fence_mu);
+    if (g_rsx_fence_wait_hook) g_rsx_fence_wait_hook(0);
 }
 static int eng_query_async(void)
 {
@@ -3898,6 +3942,7 @@ typedef struct eng_pipe_job {
     u32 frame;
     int ahead;               /* of the list built ahead: nobody waits for it, the worker frees it */
     int waited_out;          /* an opaque draw waited the longest for it: no draw waits again */
+    int slow;                /* a program of it is being compiled, not read (rsx_draw_engine_build_slow) */
     const struct eng_text *tvs, *tps;   /* an `ahead` job's texts, instead of vs and ps */
     struct eng_pipe_job* next;
 } eng_pipe_job;
@@ -3915,6 +3960,19 @@ static u32 s_pj_ahead_queued, s_pj_ahead_built, s_pj_ahead_failed;
 static int s_pj_ahead_all;   /* the whole list is queued */
 static struct timespec s_pj_ahead_t0;
 static int s_pj_started, s_pj_quit;
+static _Thread_local eng_pipe_job* t_pj;   /* the job a build worker is at */
+/* From the backend's pipeline_create: this build needs a compiler, where one whose programs are in the cache takes a few
+ * milliseconds. Nobody waits for it any longer (eng_pipe_wait_budgeted). */
+void rsx_draw_engine_build_slow(void)
+{
+    eng_pipe_job* const j = t_pj;
+    if (!j || j->slow) return;
+    pj_lock(&s_pj_mu);
+    j->slow = 1;
+    pj_broadcast(&s_pj_done);
+    pj_unlock(&s_pj_mu);
+}
+static void gl_write_out(void);
 #define PJ_MAX_THREADS 8
 static pj_thread_t s_pj_threads[PJ_MAX_THREADS];
 static int s_pj_nthreads;
@@ -4016,11 +4074,16 @@ static void* eng_pipe_worker(void* arg)
     (void)arg;
 #if defined(__APPLE__)
     pthread_setname_np("rsx pipeline build");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__SWITCH__)
     pthread_setname_np(pthread_self(), "rsx pipe build");
 #endif
     for (;;) {
         pj_lock(&s_pj_mu);
+        if (!s_pj_head && !s_pj_ahead_head) {   /* nothing to build: what the guest list has new, to its files */
+            pj_unlock(&s_pj_mu);
+            gl_write_out();
+            pj_lock(&s_pj_mu);
+        }
         while (!s_pj_head && !s_pj_ahead_head && !s_pj_quit) pj_wait(&s_pj_work, &s_pj_mu);
         eng_pipe_job* j = s_pj_head;
         if (j) {
@@ -4036,8 +4099,10 @@ static void* eng_pipe_worker(void* arg)
         struct timespec t0, t1;
         timespec_get(&t0, TIME_UTC);
         if (j->ahead && eng_heap_room()) { j->vs = eng_text_open(j->tvs); j->ps = eng_text_open(j->tps); }
+        t_pj = j;
         const u32 h = j->vs && j->ps ? g.be->pipeline_create(g.be->user, j->vs, j->ps, &j->rs,
                                                              &j->layout, j->stride, j->rt_fmt, j->rt_count) : 0;
+        t_pj = NULL;
         timespec_get(&t1, TIME_UTC);
         const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (ms >= 20.0 && !j->ahead)
@@ -4144,7 +4209,7 @@ static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_b
         dl = t0;
         dl.tv_nsec += (left_us % 1000000L) * 1000L; dl.tv_sec += left_us / 1000000L + dl.tv_nsec / 1000000000L;
         dl.tv_nsec %= 1000000000L;
-        while (!j->done) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
+        while (!j->done && !j->slow) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
         struct timespec t1; timespec_get(&t1, TIME_UTC);
         left_us -= (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L);
     }
@@ -4196,7 +4261,7 @@ static int eng_pipe_must_wait(const rsx_be_render_state* rs)
 }
 /* Until the job is done, at most 10 s, once (a build that never finishes skips
  * its draws, as any other's); how long it took, in ms. */
-static double eng_pipe_wait_done(eng_pipe_job* j, double remaining_ms)
+static double eng_pipe_wait_done(eng_pipe_job* j, double remaining_ms, int quick)
 {
     if (j->waited_out || __atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) return 0.0;
     struct timespec t0, dl, t1;
@@ -4208,7 +4273,7 @@ static double eng_pipe_wait_done(eng_pipe_job* j, double remaining_ms)
     dl.tv_nsec += (long)((remaining_ms - (long)(remaining_ms / 1000.0) * 1000.0) * 1e6);
     if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
     pj_lock(&s_pj_mu);
-    while (!j->done) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
+    while (!j->done && !(quick && j->slow)) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
     pj_unlock(&s_pj_mu);
     timespec_get(&t1, TIME_UTC);
     const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -4241,8 +4306,21 @@ static double eng_pipe_wait_budgeted(eng_pipe_job* j)
         s_wait_frame = g.frames;
         s_wait_ms = 0.0;
     }
-    if (s_wait_budget <= 0.0 || s_wait_ms >= s_wait_budget) return 0.0;
-    const double ms = eng_pipe_wait_done(j, s_wait_budget - s_wait_ms);
+    /* RSX_PIPE_QUICK_MS: a pipeline whose programs only have to be read from the cache is worth its few milliseconds,
+     * where the whole budget is not (a compiler run): so long a frame, the scene does not show black for them. */
+    static double s_quick_budget = -1.0;
+    if (s_quick_budget < 0.0) {
+        const char* e = getenv("RSX_PIPE_QUICK_MS");
+#if defined(__SWITCH__)
+        s_quick_budget = (e && *e) ? atof(e) : 100.0;
+#else
+        s_quick_budget = (e && *e) ? atof(e) : 0.0;
+#endif
+    }
+    const int quick = s_quick_budget > s_wait_budget;
+    const double budget = quick ? s_quick_budget : s_wait_budget;
+    if (budget <= 0.0 || s_wait_ms >= budget || (quick && __atomic_load_n(&j->slow, __ATOMIC_ACQUIRE))) return 0.0;
+    const double ms = eng_pipe_wait_done(j, budget - s_wait_ms, quick);
     s_wait_ms += ms;
     return ms;
 }
@@ -4304,6 +4382,36 @@ static FILE* s_gl_progs;
 static u64* s_gl_keys;       /* pipeline keys listed (open addressing, 0 = empty) */
 static u64* s_gl_progset;    /* program hashes stored, the kind folded in */
 static u32 s_gl_nkeys, s_gl_nprogs;
+/* What is new for the two files: the draw's thread only puts it here, a build worker writes it (gl_write_out). A card's
+ * write takes milliseconds, and an effect's first frame has a dozen new pipelines. */
+typedef struct { char* p; size_t n, cap; } gl_buf;
+static gl_buf s_gl_new[2];   /* the lines, the programs */
+static pj_mutex_t s_gl_mu = PJ_MUTEX_INIT, s_gl_file_mu = PJ_MUTEX_INIT;
+static void gl_put(int which, const void* p, size_t n)   /* under s_gl_mu */
+{
+    gl_buf* b = &s_gl_new[which];
+    if (b->n + n > b->cap) {
+        const size_t cap = (b->n + n) * 2 + 65536;
+        char* q = (char*)realloc(b->p, cap);
+        if (!q) return;
+        b->p = q; b->cap = cap;
+    }
+    memcpy(b->p + b->n, p, n);
+    b->n += n;
+}
+static void gl_write_out(void)
+{
+    pj_lock(&s_gl_file_mu);
+    pj_lock(&s_gl_mu);
+    gl_buf a = s_gl_new[0], b = s_gl_new[1];
+    memset(s_gl_new, 0, sizeof s_gl_new);
+    pj_unlock(&s_gl_mu);
+    /* the programs first: a line names two of them */
+    if (b.n && s_gl_progs) { fwrite(b.p, 1, b.n, s_gl_progs); fflush(s_gl_progs); }
+    if (a.n && s_gl_lines) { fwrite(a.p, 1, a.n, s_gl_lines); fflush(s_gl_lines); }
+    pj_unlock(&s_gl_file_mu);
+    free(a.p); free(b.p);
+}
 
 static const char* eng_guest_dir(void)
 {
@@ -4372,9 +4480,10 @@ static u64 gl_program(char kind, const u8* p, u32 n)
     const u64 h = eng_fnv1a(p, n, 1469598103934665603ull);
     if (gl_set_add(s_gl_progset, &s_gl_nprogs, h ^ (u64)(u8)kind)) {
         const u32 head[4] = { GL_PROG_MAGIC, ((u32)(u8)kind << 24) | (n & 0xFFFFFFu), (u32)h, (u32)(h >> 32) };
-        fwrite(head, 4, 4, s_gl_progs);
-        fwrite(p, 1, n, s_gl_progs);
-        fflush(s_gl_progs);
+        pj_lock(&s_gl_mu);
+        gl_put(1, head, sizeof head);
+        gl_put(1, p, n);
+        pj_unlock(&s_gl_mu);
     }
     return h;
 }
@@ -4391,7 +4500,7 @@ static u64 gl_text_hash(const char* s)
  * structural key (rsx_fp_scan). eng_guest_record checks the two agree. */
 static u64 gl_key(u64 vp_hash, u64 fp_key, u32 fp_ctrl, u32 cube_mask, u32 vol_mask, u32 vtex_mask,
                   u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask, u32 unnorm_dim[16][3],
-                  u32 texop_mask, const u32* texel_ops, u32 ucp, u32 vp_bb,
+                  u32 texop_mask, const u32* texel_ops, u32 ucp, u32 vp_start, u32 vp_bb,
                   const rsx_vertex_layout_plan* layout, rsx_be_format rt_fmt, u32 rt_count,
                   const rsx_be_render_state* rs)
 {
@@ -4419,6 +4528,7 @@ static u64 gl_key(u64 vp_hash, u64 fp_key, u32 fp_ctrl, u32 cube_mask, u32 vol_m
         key = eng_fnv1a(texel_ops, UM_SIZE(texel_ops), key);
     }
     if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
+    if (vp_start) key = eng_fnv1a(&vp_start, sizeof vp_start, key);
     if (vp_bb) {
         static const u32 bb_tag = 0x53544242u;   /* "BBTS" */
         key = eng_fnv1a(&bb_tag, sizeof bb_tag, key);
@@ -4539,13 +4649,22 @@ static void eng_guest_record(u64 key, u64 fp_key, const u8* vp_uc, u32 vp_instrs
     gl_format(line, sizeof line, key, vh, vp_instrs, fh, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask,
               shadow_mask, shadow_funcs, unnorm_mask, unnorm_dim, texop_mask, texel_ops, ucp, vp_bb,
               layout, rt_fmt, rt_count, rs);
-    if (to_list) { fputs(line, s_gl_lines); fputc('\n', s_gl_lines); fflush(s_gl_lines); }
+    if (to_list) {
+        pj_lock(&s_gl_mu);
+        gl_put(0, line, strlen(line));
+        gl_put(0, "\n", 1);
+        pj_unlock(&s_gl_mu);
+#if defined(ENG_ASYNC_BUILDS)
+        if (!eng_async_on())
+#endif
+        gl_write_out();
+    }
     if (!to_log) return;
     /* The list's key must be the engine's, or guest_keys.txt names other
      * pipelines than the ones a run meets. */
     { static int said;
       const u64 k2 = fp_key ? gl_key(vh, fp_key, fp_ctrl, cube_mask, vol_mask, vtex_mask, shadow_mask, shadow_funcs,
-                                     unnorm_mask, unnorm_dim, texop_mask, texel_ops, ucp, vp_bb,
+                                     unnorm_mask, unnorm_dim, texop_mask, texel_ops, ucp, rsx_dsp_vp_start(&g.rsx), vp_bb,
                                      layout, rt_fmt, rt_count, rs) : key;
       if (k2 != key && !said) {
           said = 1;
@@ -4612,7 +4731,29 @@ static const char* gl_field(const char* line, const char* name)
  * every build waited for. `ahead` (RSX_GUEST_PREWARM=<folder of a list>): the
  * list queued for the build workers as the engine comes up, so that a title's
  * pipelines are there before its first draw with them; a draw's own build
- * still goes first. Only the decompiling is done here, before any draw. */
+ * still goes first. Only the decompiling is done here, before any draw.
+ * `ahead` 2 (rsx_draw_engine_preload): each made here and now, as an entry the title's first draw with it finds. */
+static int (*s_preload_tell)(u32 done, u32 total);
+static void eng_pipe_enter(u64 key, u32 handle, const u8* vp, u32 vn, struct eng_pipe_job* job);
+#if defined(ENG_ASYNC_BUILDS)
+/* A listed pipeline's build: 0 when it is over, 1 when it is not after a while (the bar moves on). */
+static int eng_preload_wait(u32 i)
+{
+    eng_pipe_job* const j = g.pipelines[i].job;
+    if (!g.pipelines[i].pending || !j) return 0;
+    struct timespec dl;
+    timespec_get(&dl, TIME_UTC);
+    dl.tv_nsec += 50000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+    pj_lock(&s_pj_mu);
+    while (!j->done) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
+    const int over = j->done;
+    pj_unlock(&s_pj_mu);
+    if (!over) return 1;
+    eng_pipe_poll(&g.pipelines[i], 0);
+    return 0;
+}
+#endif
 static void eng_guest_rebuild(const char* dir, int ahead)
 {
     if (!dir) { fprintf(stderr, "[rsx engine] guest rebuild: no PS3RECOMP_GUEST_DIR / PS3RECOMP_DXBC_CACHE\n"); return; }
@@ -4620,7 +4761,7 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     char path[1100];
     snprintf(path, sizeof path, "%s/guest_programs.bin", dir);
     FILE* f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "[rsx engine] guest rebuild: no %s\n", path); return; }
+    if (!f) { if (ahead != 2) fprintf(stderr, "[rsx engine] guest rebuild: no %s\n", path); return; }
     fseek(f, 0, SEEK_END); const long size = ftell(f); fseek(f, 0, SEEK_SET);
     u8* progs = (u8*)malloc((size_t)size + 1);
     if (!progs || fread(progs, 1, (size_t)size, f) != (size_t)size) { fclose(f); free(progs); return; }
@@ -4643,11 +4784,17 @@ static void eng_guest_rebuild(const char* dir, int ahead)
             o += 16 + (long)n_; } } while (0)
     static char line[16384];
     u32 lines = 0, built = 0, failed = 0, missing = 0, changed = 0, queued = 0;
+    u32 total = 0, twice = 0, waited = g.n_pipelines;
+    if (ahead == 2) {
+        while (fgets(line, sizeof line, f)) total += line[0] == 'P';
+        rewind(f);
+    }
 #if defined(ENG_ASYNC_BUILDS)
     eng_pipe_job** jobs = NULL; u32 njobs = 0, capjobs = 0;
 #endif
     while (fgets(line, sizeof line, f)) {
         if (line[0] != 'P') continue;
+        if (ahead == 2 && s_preload_tell && s_preload_tell(lines - (g.n_pipelines - waited), total)) break;
         lines++;
         unsigned long long key, vh, fh, ovs = 0, ops = 0;
         unsigned vp_instrs = 0, vp_start = 0, fp_size = 0;
@@ -4719,11 +4866,36 @@ static void eng_guest_rebuild(const char* dir, int ahead)
                          texop, tops, ucp, vp_bb, &layout, &rs, &fp_key) != 0) { failed++; continue; }
         if (keys)
             fprintf(keys, "%016llx\n", (unsigned long long)gl_key((u64)vh, fp_key, fp_ctrl, cube, vol, vtex, shadow,
-                    sfuncs, unnorm, udim, texop, tops, ucp, vp_bb, &layout, (rsx_be_format)rtf, rtc, &rs));
+                    sfuncs, unnorm, udim, texop, tops, ucp, vp_start, vp_bb, &layout, (rsx_be_format)rtf, rtc, &rs));
         const u64 nvs = gl_text_hash(s_vs_hlsl), nps = gl_text_hash(s_ps_hlsl);
         if (remap && (nvs != ovs || nps != ops)) {
             changed++;
             fprintf(remap, "%016llx %016llx %016llx %016llx\n", ovs, (unsigned long long)nvs, ops, (unsigned long long)nps);
+        }
+        if (ahead == 2) {
+            const u64 k = gl_key((u64)vh, fp_key, fp_ctrl, cube, vol, vtex, shadow, sfuncs, unnorm, udim, texop, tops,
+                                 ucp, vp_start, vp_bb, &layout, (rsx_be_format)rtf, rtc, &rs);
+            if (eng_pipe_find(k)) { twice++; continue; }
+            if (g.n_pipelines >= ENG_MAX_PIPELINES) { failed++; continue; }
+#if defined(ENG_ASYNC_BUILDS)
+            /* By the workers, whose stacks a compiler run fits in; this thread decompiles the next ones meanwhile. */
+            struct eng_pipe_job* const j = eng_async_on() ? eng_pipe_submit(s_vs_hlsl, s_ps_hlsl, &rs, &layout, layout.stride,
+                                                                            (rsx_be_format)rtf, rtc) : NULL;
+            if (j) {
+                eng_pipe_enter(k, 0, vp, vn, j);
+                built++;
+                while (waited < g.n_pipelines &&
+                       (!g.pipelines[waited].pending || __atomic_load_n(&g.pipelines[waited].job->done, __ATOMIC_ACQUIRE)))
+                    eng_pipe_poll(&g.pipelines[waited++], 0);
+                while (g.n_pipelines - waited > 32u) if (!eng_preload_wait(waited)) waited++;
+                    else if (s_preload_tell && s_preload_tell(lines - (g.n_pipelines - waited), total)) goto stop;
+                continue;
+            }
+#endif
+            const u32 h = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, &rs, &layout, layout.stride,
+                                                (rsx_be_format)rtf, rtc);
+            if (h) { eng_pipe_enter(k, h, vp, vn, NULL); built++; } else failed++;
+            continue;
         }
 #if defined(ENG_ASYNC_BUILDS)
         if (ahead) {
@@ -4746,6 +4918,7 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     }
 #undef GL_FIND
 #if defined(ENG_ASYNC_BUILDS)
+stop:
     for (u32 i = 0; i < njobs; i++) {
         while (!__atomic_load_n(&jobs[i]->done, __ATOMIC_ACQUIRE)) {
             pj_lock(&s_pj_mu);
@@ -4761,6 +4934,18 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     if (remap) fclose(remap);
     if (keys) fclose(keys);
     free(progs);
+    if (ahead == 2) {
+#if defined(ENG_ASYNC_BUILDS)
+        while (waited < g.n_pipelines) if (!eng_preload_wait(waited)) waited++;
+            else if (s_preload_tell && s_preload_tell(lines - (g.n_pipelines - waited), total)) break;
+#endif
+        if (s_preload_tell) s_preload_tell(lines, total);
+        struct timespec t1; timespec_get(&t1, TIME_UTC);
+        fprintf(stderr, "[rsx engine] %u of %u listed pipelines made before the start in %.2f s (%u failed, %u with a program missing, "
+                        "%u listed twice)\n", built, total, (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9,
+                failed, missing, twice);
+        return;
+    }
     if (ahead) {
 #if defined(ENG_ASYNC_BUILDS)
         pj_lock(&s_pj_mu); s_pj_ahead_all = 1; pj_unlock(&s_pj_mu);
@@ -4778,6 +4963,33 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     fprintf(stderr, "[rsx engine] guest rebuild: %u pipelines listed, %u built, %u failed, %u with a program missing; "
                     "%u now translate differently (guest_remap.txt); their keys in guest_keys.txt\n",
             lines, built, failed, missing, changed);
+}
+
+/* A pipeline made from the list, as eng_pipeline_get enters one made for a draw. */
+static void eng_pipe_enter(u64 key, u32 handle, const u8* vp, u32 vn, struct eng_pipe_job* job)
+{
+    eng_pipeline* p = &g.pipelines[g.n_pipelines];
+    memset(p, 0, sizeof *p);
+    p->key = key;
+    p->handle = handle;
+    p->vp_fnv = eng_fnv1a(vp, vn, 1469598103934665603ull);
+    p->vp_hlsl = gl_text_hash(s_vs_hlsl);
+    p->fp_hlsl = gl_text_hash(s_ps_hlsl);
+    p->pending = job != NULL;
+    p->job = job;
+    eng_pipe_index_add(g.n_pipelines);
+    g.n_pipelines++;
+}
+/* The pipelines earlier runs met (PS3RECOMP_GUEST_DIR's list, and that of `shipped`, another folder, or NULL), before the
+ * title's start; tell(done, total) is called between them, and ends it with 1. */
+void rsx_draw_engine_preload(const char* shipped, int (*tell)(u32 done, u32 total))
+{
+    if (!g.ready || !g.be) return;
+    s_preload_tell = tell;
+    if (shipped && *shipped) eng_guest_rebuild(shipped, 2);
+    if (eng_guest_dir()) eng_guest_rebuild(eng_guest_dir(), 2);
+    s_preload_tell = NULL;
+    gl_open();   /* (what is listed already is read now, not at the first new pipeline) */
 }
 
 /* The pipelines by what decided them, each part a small number that stands
@@ -6040,6 +6252,19 @@ static int eng_feedback_shared(const eng_surface* s)
  * clear, the target made again -- or the frame ends. RSX_SNAP_ALPHA=0: every
  * such draw takes its own. */
 int g_rsx_snap_alpha = -1;
+
+/* A draw that samples the target it writes reads the target itself, after a
+ * barrier, where the backend can do that (feedback_barrier): what the RSX
+ * does, which has no copy to read. The copies are whole targets, and
+ * Drakengard 3's heat haze and particles took up to a hundred a frame. A
+ * draw whose pixels read others it has already written may differ from the
+ * copy there, as on the console. RSX_FEEDBACK_LIVE=1. */
+int g_rsx_feedback_live = -1;
+static int eng_feedback_live(void)
+{
+    if (g_rsx_feedback_live < 0) { const char* e = getenv("RSX_FEEDBACK_LIVE"); g_rsx_feedback_live = e && e[0] == '1'; }
+    return g_rsx_feedback_live && g.be->feedback_barrier && g.be->surface_view;
+}
 static int eng_feedback_alpha_on(void)
 {
     if (g_rsx_snap_alpha < 0) { const char* e = getenv("RSX_SNAP_ALPHA"); g_rsx_snap_alpha = !(e && e[0] == '0'); }
@@ -6104,6 +6329,13 @@ static int eng_target_maybe(u32 location, u32 offset)
     const u32 b = ENG_TARGET_BIT(location, offset);
 #undef ENG_TARGET_BIT
     return (int)((bits[b >> 6] >> (b & 63u)) & 1u);
+}
+
+/* A snapshot's handle wearing the unit's crossbar; 0 when the backend has no view for it. */
+static u32 eng_copy_view(u32 copy, const rsx_dsp_texture* t)
+{
+    if (g.be->texture_view) return g.be->texture_view(g.be->user, copy, t->remap & 0xFFFFu, t->format);
+    return g.be->surface_view ? g.be->surface_view(g.be->user, copy, t->remap & 0xFFFFu, t->format) : 0;
 }
 
 static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
@@ -6178,6 +6410,16 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                  * flips; binding the live target is undefined, and the old
                  * fallback -- the guest's stale bytes -- came out white on
                  * every such frame. Sample a copy taken at this point. */
+                if (eng_feedback_live()) {
+                    const u32 view = g.be->surface_view(g.be->user, g.surfaces[i].handle, t.remap & 0xFFFFu, t.format);
+                    if (view) {
+                        if (g.surfaces[i].live_alpha != g.frames + 1u || !eng_reads_alpha_only(u, &t, &g.surfaces[i]))
+                            g.be->feedback_barrier(g.be->user, g.surfaces[i].handle);
+                        g.surfaces[i].live_alpha = g.frames + 1u;
+                        textures[u] = view;
+                        break;
+                    }
+                }
                 if (s_snap_stats < 0) s_snap_stats = getenv("RSX_SNAP_STATS") ? 1 : 0;
                 /* The copy an earlier draw of this pass took, when shared
                  * (eng_feedback_shared); else a new one, counted. */
@@ -6203,8 +6445,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                     g.surfaces[i].feedback_alpha = snap ? g.frames + 1u : 0;
                 }
                 if (snap) {
-                    const u32 view = g.be->surface_view
-                        ? g.be->surface_view(g.be->user, snap, t.remap & 0xFFFFu, t.format) : 0;
+                    const u32 view = eng_copy_view(snap, &t);
                     textures[u] = view ? view : snap;
                     { static int _n = 0; if (_n < 4 && ++_n)
                         fprintf(stderr, "[rsx engine] unit %u samples its own target s%u: bound a copy\n", u, i); }
@@ -6247,8 +6488,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                       if (!off && base_fmt == 0x85u) {
                           const u32 pk = eng_zdepth_packed(i, t.width, t.height);
                           if (pk) {
-                              const u32 view = g.be->surface_view
-                                  ? g.be->surface_view(g.be->user, pk, t.remap & 0xFFFFu, t.format) : 0;
+                              const u32 view = eng_copy_view(pk, &t);
                               textures[u] = view ? view : pk;
                           }
                       } }
@@ -7082,7 +7322,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
     if (g.q_cur && g.be->query_set) { g.be->query_set(g.be->user, g.q_cur); g.q_draws++; }
     for (u32 i = 0; i < n_targets; i++)
-        if (g.surfaces[targets[i]].feedback_alpha && (i || !eng_keeps_alpha(rs))) g.surfaces[targets[i]].feedback_alpha = 0;
+        if ((g.surfaces[targets[i]].feedback_alpha || g.surfaces[targets[i]].live_alpha) && (i || !eng_keeps_alpha(rs)))
+            g.surfaces[targets[i]].feedback_alpha = g.surfaces[targets[i]].live_alpha = 0;
     if (g.be->set_render_state) g.be->set_render_state(g.be->user, rs);
     if (vce && vce->buf)
         g.be->draw_buffer(g.be->user, topology, vce->buf, 0, uploaded,
@@ -7233,6 +7474,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                 g.be->clear_color(g.be->user, s->handle, rgba);
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
             g.surfaces[targets[i]].feedback_alpha = 0;
+            g.surfaces[targets[i]].live_alpha = 0;
         }
     }
     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {

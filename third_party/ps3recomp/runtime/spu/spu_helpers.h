@@ -512,19 +512,16 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
  * leaf of every SPU audio thread in Drakengard 3 (MultiStream's mixer and DSP
  * overlays), about one host core between them. vqtbl2q selects from the
  * 32-byte {A,B} table in one instruction, so no from-B blend is needed. */
+/* A result byte and the selector byte that names it have the same host position, so nothing needs its words turned:
+ * SPU byte P of the table is host byte P ^ 3. A selector with its top bit set is past the table's end, which gives 0,
+ * and 110xxxxx adds 0xFF, 111xxxxx 0x80. */
 static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
-    const uint8x16_t sw = { 3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12 };
-    uint8x16_t A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
-    A = vqtbl1q_u8(A, sw); B = vqtbl1q_u8(B, sw); C = vqtbl1q_u8(C, sw);
-    uint8x16x2_t tbl; tbl.val[0] = A; tbl.val[1] = B;
-    uint8x16_t r = vqtbl2q_u8(tbl, vandq_u8(C, vdupq_n_u8(0x1F)));
-    /* Special selectors: 10x -> 0x00, 110 -> 0xFF, 111 -> 0x80. */
-    const uint8x16_t m80 = vceqq_u8(vandq_u8(C, vdupq_n_u8(0x80)), vdupq_n_u8(0x80));
-    const uint8x16_t mC0 = vceqq_u8(vandq_u8(C, vdupq_n_u8(0xC0)), vdupq_n_u8(0xC0));
-    const uint8x16_t mE0 = vceqq_u8(vandq_u8(C, vdupq_n_u8(0xE0)), vdupq_n_u8(0xE0));
-    const uint8x16_t special = vbslq_u8(mE0, vdupq_n_u8(0x80), mC0);
-    r = vqtbl1q_u8(vbslq_u8(m80, special, r), sw);
-    u128 out; memcpy(&out, &r, 16); return out;
+    uint8x16x2_t t; uint8x16_t C; memcpy(&t.val[0], &a, 16); memcpy(&t.val[1], &b, 16); memcpy(&C, &c, 16);
+    const uint8x16_t r = vqtbl2q_u8(t, veorq_u8(vandq_u8(C, vdupq_n_u8(0x9F)), vdupq_n_u8(3)));
+    const uint8x16_t hi = vcgeq_u8(C, vdupq_n_u8(0xC0));               /* 11xxxxxx: 0xFF */
+    const uint8x16_t top = vshrq_n_u8(vcgeq_u8(C, vdupq_n_u8(0xE0)), 1);   /* 111xxxxx: 0x7F, which leaves 0x80 */
+    const uint8x16_t o = vorrq_u8(r, vbicq_u8(hi, top));
+    u128 out; memcpy(&out, &o, 16); return out;
 }
 #else
 static inline u128 spu_shufb(u128 a, u128 b, u128 c) { return spu_shufb_ref(a, b, c); }
@@ -1833,8 +1830,32 @@ static inline u128 spu_fi(u128 a, u128 b) {
     r = vbicq_u32(r, vorrq_u32(vceqzq_u32(exp), vceqzq_u32(e2))); /* zero operand, underflow: +0 */
     u128 out; memcpy(&out, &r, 16); return out;
 }
-static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
-static inline u128 spu_frsqest(u128 a)         { return spu_frsqest_ref(a); }
+/* frest, frsqest: four table reads, the exponents together. */
+static inline uint32x4_t spu__lut4(const uint32_t* t, uint32x4_t i) {
+    const uint64_t u = vgetq_lane_u64(vreinterpretq_u64_u32(i), 0), v = vgetq_lane_u64(vreinterpretq_u64_u32(i), 1);
+    uint32x4_t r = vld1q_dup_u32(t + (uint32_t)u);
+    r = vld1q_lane_u32(t + (u >> 32), r, 1);
+    r = vld1q_lane_u32(t + (uint32_t)v, r, 2);
+    return vld1q_lane_u32(t + (v >> 32), r, 3);
+}
+static inline u128 spu_frest(u128 a) {
+    uint32x4_t x; memcpy(&x, &a, 16);
+    const uint32x4_t e = vandq_u32(vshrq_n_u32(x, 23), vdupq_n_u32(0xFFu));
+    const uint32x4_t f = spu__lut4(spu_frest_fraction_lut, vandq_u32(vshrq_n_u32(x, 18), vdupq_n_u32(0x1Fu)));
+    uint32x4_t n = vqsubq_u32(vdupq_n_u32(253u), e);                               /* 0 from 253 on */
+    n = vorrq_u32(n, vshrq_n_u32(vceqzq_u32(e), 24));                               /* 255 for a zero */
+    const uint32x4_t r = vorrq_u32(vorrq_u32(vandq_u32(x, vdupq_n_u32(0x80000000u)), vshlq_n_u32(n, 23)), f);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
+static inline u128 spu_frsqest(u128 a) {
+    uint32x4_t x; memcpy(&x, &a, 16);
+    const uint32x4_t e = vandq_u32(vshrq_n_u32(x, 23), vdupq_n_u32(0xFFu));
+    const uint32x4_t f = spu__lut4(spu_frsqest_fraction_lut, vandq_u32(vshrq_n_u32(x, 18), vdupq_n_u32(0x3Fu)));
+    uint32x4_t n = vsubq_u32(vdupq_n_u32(190u), vshrq_n_u32(vaddq_u32(e, vdupq_n_u32(1u)), 1));
+    n = vorrq_u32(n, vshrq_n_u32(vceqzq_u32(e), 24));
+    const uint32x4_t r = vorrq_u32(vshlq_n_u32(n, 23), f);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
 /* cflts, scales 0..127: scaling by 2^scale is exact or overflows (an infinity, or
  * FLT_MAX under round-toward-zero, both of which FCVTZS saturates like the SPU), and an
  * underflow truncates to 0 either way. FCVTZS truncates toward zero and saturates
@@ -1855,8 +1876,29 @@ static inline u128 spu_cflts(u128 a, int i8) {
     u128 out; memcpy(&out, &r, 16); return out;
 }
 static inline u128 spu_cfltu(u128 a, int i8)   { return spu_cfltu_ref(a, i8); }
-static inline u128 spu_csflt(u128 a, int i8)   { return spu_csflt_ref(a, i8); }
-static inline u128 spu_cuflt(u128 a, int i8)   { return spu_cuflt_ref(a, i8); }
+/* csflt, cuflt under any rounding: what lies below the top 24 bits is taken off first, so the conversion is exact, and
+ * so is the scaling, which stays in the ordinary range for these scales. */
+static inline uint32x4_t spu__top24(uint32x4_t m) {
+    const int32x4_t cut = vmaxq_s32(vsubq_s32(vdupq_n_s32(8), vreinterpretq_s32_u32(vclzq_u32(m))), vdupq_n_s32(0));
+    return vandq_u32(m, vshlq_u32(vdupq_n_u32(0xFFFFFFFFu), cut));
+}
+static inline u128 spu_csflt(u128 a, int i8) {
+    const int k = (i8 & 0xFF) - 155;
+    if (k < -126 || k > 95) return spu_csflt_ref(a, i8);
+    uint32x4_t x; memcpy(&x, &a, 16);
+    const uint32x4_t sign = vandq_u32(x, vdupq_n_u32(0x80000000u));
+    const float32x4_t f = vcvtq_f32_u32(spu__top24(vreinterpretq_u32_s32(vabsq_s32(vreinterpretq_s32_u32(x)))));
+    const uint32x4_t r = vorrq_u32(vreinterpretq_u32_f32(vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(k + 127) << 23)))), sign);
+    u128 out; memcpy(&out, &r, 16); return out;
+}
+static inline u128 spu_cuflt(u128 a, int i8) {
+    const int k = (i8 & 0xFF) - 155;
+    if (k < -126 || k > 95) return spu_cuflt_ref(a, i8);
+    uint32x4_t x; memcpy(&x, &a, 16);
+    const float32x4_t f = vcvtq_f32_u32(spu__top24(x));
+    const uint32x4_t r = vreinterpretq_u32_f32(vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(k + 127) << 23))));
+    u128 out; memcpy(&out, &r, 16); return out;
+}
 #else
 static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
 static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }

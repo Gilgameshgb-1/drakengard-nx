@@ -11,11 +11,40 @@
  * The synthesis keeps 32 values per step instead of the standard's 64-value
  * V vectors: V[i] = X[16+i] with X[m] = sum_k S[k] cos(m(2k+1)pi/64), and X
  * is antisymmetric about 32 and 64, so X[0..31] determine all of it.
+ *
+ * A fight has dozens of these streams, and the plain form of it (sums as the
+ * standard writes them, codewords a bit at a time) was a tenth of a Switch
+ * core and more. So codewords come from a table of their first 8 bits, the
+ * long IMDCT uses that its 36 outputs are 18 up to their signs, and the
+ * synthesis does four steps at once, one vector lane each: the matrixing as
+ * a fast DCT-II and each of the window's products straight from the rows of
+ * X, kept in the order of time. Samples are within 1 of the plain form's.
  */
 #include "apu/mp3dec.h"
 #include "apu/mp3dec_tables.h"
 #include <math.h>
 #include <string.h>
+#if defined(__GNUC__) && !defined(__clang__)
+/* The vectors are written out below; GCC's own on top of them took them apart and put them together again. */
+#pragma GCC optimize("no-tree-loop-vectorize", "no-tree-slp-vectorize")
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+/* four floats; the compilers' own vectors, on x86-64 as on AArch64 */
+typedef float v4f __attribute__((vector_size(16)));
+#define INL static inline __attribute__((always_inline))
+typedef float v4fu __attribute__((vector_size(16), aligned(4)));
+INL v4f v4_ld(const float* p) { return (v4f)*(const v4fu*)p; }
+INL void v4_st(float* p, v4f v) { *(v4fu*)p = (v4fu)v; }
+#if defined(__aarch64__)
+#define V4_MLA(a, x, c, l) vfmaq_laneq_f32((a), (x), (c), (l))   /* a + x * c[l] */
+INL v4f v4_rev(v4f v) { v = vrev64q_f32(v); return vextq_f32(v, v, 2); }
+#else
+#define V4_MLA(a, x, c, l) ((a) + (x) * (c)[l])
+INL v4f v4_rev(v4f v) { return (v4f){ v[3], v[2], v[1], v[0] }; }
+#endif
 
 /* ---- bits ------------------------------------------------------------------ */
 
@@ -41,14 +70,53 @@ static inline uint32_t bits_get1(bits_t* b)
     return v;
 }
 
-/* One Huffman codeword of table t (k_huff_start index): returns x << 4 | y. */
-static inline int huff_word(bits_t* b, int t)
+/* The next bits, the first at the top, 57 of them at least. */
+INL uint64_t bits_peek(const bits_t* b)
 {
+    uint64_t w;
+    memcpy(&w, b->buf + (b->pos >> 3), 8);
+    return __builtin_bswap64(w) << (b->pos & 7);
+}
+
+/* What the first 8 bits of a codeword lead to, by table: its length << 8 | x << 4 | y, or HUFF_ON | the tree's node
+ * after them. Made on first use; two threads doing so at once write the same. */
+#define HUFF_ON 0x8000u
+static uint16_t s_huff[34][256];
+static int s_huff_made;
+static void huff_make(void)
+{
+    if (__atomic_load_n(&s_huff_made, __ATOMIC_ACQUIRE)) return;
+    for (int t = 0; t < 34; t++) {
+        if (k_huff_start[t] == 0xFFFFu) continue;
+        const uint16_t* tree = k_huff_tree + k_huff_start[t];
+        for (unsigned v = 0; v < 256; v++) {
+            unsigned node = 0, e = 0;
+            for (int n = 0; n < 8 && !e; n++) {
+                const unsigned c = tree[2 * node + ((v >> (7 - n)) & 1u)];
+                if (c & 0x8000u) e = (unsigned)(n + 1) << 8 | (c & 0xFFu);
+                else node = c;
+            }
+            s_huff[t][v] = (uint16_t)(e ? e : HUFF_ON | node);
+        }
+    }
+    __atomic_store_n(&s_huff_made, 1, __ATOMIC_RELEASE);
+}
+/* The codeword of table t at the top of w: x << 4 | y, and its length. */
+INL unsigned huff_top(uint64_t w, int t, int* len)
+{
+    const unsigned e = s_huff[t][w >> 56];
+    if (__builtin_expect(!(e & HUFF_ON), 1)) {
+        *len = (int)(e >> 8);
+        return e & 0xFFu;
+    }
     const uint16_t* tree = k_huff_tree + k_huff_start[t];
-    unsigned node = 0;
-    for (;;) {
-        const unsigned c = tree[2 * node + bits_get1(b)];
-        if (c & 0x8000u) return (int)(c & 0xFFu);
+    unsigned node = e & 0x7FFFu;
+    for (int n = 8;; n++) {
+        const unsigned c = tree[2 * node + ((unsigned)(w >> (63 - n)) & 1u)];
+        if (c & 0x8000u) {
+            *len = n + 1;
+            return c & 0xFFu;
+        }
         node = c;
     }
 }
@@ -291,8 +359,8 @@ static void read_scalefactors_lsf(bits_t* b, const hdr_t* h, const granule_t* r,
 /* ---- Huffman ------------------------------------------------------------------ */
 
 /* Decode one channel's spectrum (ends at bit `end`). Returns the count of
- * lines decoded; the rest are zero. */
-static int read_huffman(bits_t* b, int end, const hdr_t* h, const granule_t* r, int is[576])
+ * lines decoded; the rest are zero. *most: the largest magnitude, or more. */
+static int read_huffman(bits_t* b, int end, const hdr_t* h, const granule_t* r, int is[576], int* most)
 {
     const uint8_t* wl = k_sfb_long[h->sfreq];
     const uint8_t* ws = k_sfb_short[h->sfreq];
@@ -312,30 +380,64 @@ static int read_huffman(bits_t* b, int end, const hdr_t* h, const granule_t* r, 
     const int bv = r->big_values * 2;
     if (r1 > bv) r1 = bv;
     if (r2 > bv) r2 = bv;
-    int i = 0;
-    for (; i < bv; i += 2) {
-        const int t = r->table[i < r1 ? 0 : i < r2 ? 1 : 2];
+    int i = 0, big = 15;
+    while (i < bv) {
+        const int t = r->table[i < r1 ? 0 : i < r2 ? 1 : 2], to = i < r1 ? r1 : i < r2 ? r2 : bv;
         if (t == 0 || k_huff_start[t] == 0xFFFFu) {
-            is[i] = is[i + 1] = 0;
+            for (; i < to; i++) is[i] = 0;
+            i += i & 1;
             continue;
         }
-        const int xy = huff_word(b, t), lin = k_huff_linbits[t];
-        int x = xy >> 4, y = xy & 15;
-        if (lin && x == 15) x += (int)bits_get(b, lin);
-        if (x && bits_get1(b)) x = -x;
-        if (lin && y == 15) y += (int)bits_get(b, lin);
-        if (y && bits_get1(b)) y = -y;
-        is[i] = x;
-        is[i + 1] = y;
+        const int lin = k_huff_linbits[t];
+        for (; i < to; i += 2) {
+            /* at most 19 bits of codeword, twice 13 more and a sign: 47 */
+            uint64_t w = bits_peek(b);
+            int used;
+            const unsigned xy = huff_top(w, t, &used);
+            int x = (int)(xy >> 4), y = (int)(xy & 15u);
+            w <<= used;
+            if (lin && x == 15) {
+                x += (int)(w >> (64 - lin));
+                w <<= lin;
+                used += lin;
+                if (x > big) big = x;
+            }
+            int s = (int)((int64_t)w >> 63), on = x != 0;     /* the sign, there if x is not 0 */
+            x = (x ^ s) - s;
+            w <<= on;
+            used += on;
+            if (lin && y == 15) {
+                y += (int)(w >> (64 - lin));
+                w <<= lin;
+                used += lin;
+                if (y > big) big = y;
+            }
+            s = (int)((int64_t)w >> 63);
+            on = y != 0;
+            y = (y ^ s) - s;
+            used += on;
+            b->pos += used;
+            is[i] = x;
+            is[i + 1] = y;
+        }
     }
+    *most = big;
     /* count1: quadruples until part2_3_length runs out; one that runs past
      * it is not part of the spectrum. */
     const int t1 = 32 + r->count1_table;
     while (i + 4 <= 576 && b->pos < end) {
-        const int v = huff_word(b, t1) >> 4;      /* v w x y, v first */
+        uint64_t w = bits_peek(b);
+        int used;
+        const int v = (int)(huff_top(w, t1, &used) >> 4);      /* v w x y, v first */
         int q[4] = { (v >> 3) & 1, (v >> 2) & 1, (v >> 1) & 1, v & 1 };
-        for (int k = 0; k < 4; k++)
-            if (q[k] && bits_get1(b)) q[k] = -q[k];
+        w <<= used;
+        for (int k = 0; k < 4; k++) {
+            const int on = q[k], s = (int)((int64_t)w >> 63);
+            q[k] = (on ^ s) - s;
+            w <<= on;
+            used += on;
+        }
+        b->pos += used;
         if (b->pos > end) break;
         is[i] = q[0];
         is[i + 1] = q[1];
@@ -350,7 +452,15 @@ static int read_huffman(bits_t* b, int end, const hdr_t* h, const granule_t* r, 
 
 /* ---- requantization ---------------------------------------------------------- */
 
-static inline float gain_q(int q) /* 2^(q/4) */ { return ldexpf(k_pow2_quarter[q & 3], q >> 2); }
+static inline float gain_q(int q) /* 2^(q/4) */
+{
+    const int e = q >> 2;
+    if (e < -100 || e > 100) return ldexpf(k_pow2_quarter[q & 3], e);
+    const uint32_t u = (uint32_t)(e + 127) << 23;
+    float f;
+    memcpy(&f, &u, 4);
+    return k_pow2_quarter[q & 3] * f;
+}
 
 static inline float pow43(int v)
 {
@@ -358,10 +468,27 @@ static inline float pow43(int v)
     const float m = a < 256 ? k_pow43[a] : (float)pow((double)a, 4.0 / 3.0);
     return v < 0 ? -m : m;
 }
+/* n lines times g; plain: no magnitude past the table */
+INL void requant_run(const int* is, float* xr, int n, float g, int plain)
+{
+    if (plain) {
+        for (int i = 0; i < n; i++) {
+            const int v = is[i];
+            const uint32_t s = (uint32_t)v & 0x80000000u;
+            uint32_t u;
+            const float m = k_pow43[(v ^ (v >> 31)) - (v >> 31)] * g;
+            memcpy(&u, &m, 4);
+            u |= s;
+            memcpy(&xr[i], &u, 4);
+        }
+        return;
+    }
+    for (int i = 0; i < n; i++) xr[i] = is[i] ? pow43(is[i]) * g : 0.0f;
+}
 
 /* Lines in decode order: the long part in frequency order, then each short
  * band's three windows one after another. */
-static void requantize(const hdr_t* h, const granule_t* r, const scf_t* s, const int* is, int n, float* xr)
+static void requantize(const hdr_t* h, const granule_t* r, const scf_t* s, const int* is, int n, int most, float* xr)
 {
     const uint8_t* wl = k_sfb_long[h->sfreq];
     const uint8_t* ws = k_sfb_short[h->sfreq];
@@ -371,15 +498,17 @@ static void requantize(const hdr_t* h, const granule_t* r, const scf_t* s, const
     if (r->block_type == 2) long_end = r->mixed ? 36 : 0;
     for (; i < long_end && i < n; sfb++) {
         const float g = gain_q(g0 - shift * (s->l[sfb] + (r->preflag ? pretab[sfb] : 0)));
-        const int e = i + wl[sfb];
-        for (; i < e && i < n; i++) xr[i] = is[i] ? pow43(is[i]) * g : 0.0f;
+        const int e = i + wl[sfb] < n ? i + wl[sfb] : n;
+        requant_run(is + i, xr + i, e - i, g, most < 256);
+        i = e;
     }
     if (r->block_type == 2) {
         for (sfb = r->mixed ? 3 : 0; sfb < 13 && i < n; sfb++)
             for (int w = 0; w < 3; w++) {
                 const float g = gain_q(g0 - 8 * r->subblock_gain[w] - shift * s->s[sfb][w]);
-                const int e = i + ws[sfb];
-                for (; i < e && i < n; i++) xr[i] = is[i] ? pow43(is[i]) * g : 0.0f;
+                const int e = i + ws[sfb] < n ? i + ws[sfb] : n;
+                requant_run(is + i, xr + i, e - i, g, most < 256);
+                i = e;
             }
     }
     for (; i < 576; i++) xr[i] = 0.0f;
@@ -392,6 +521,17 @@ static void requantize(const hdr_t* h, const granule_t* r, const scf_t* s, const
 static void stereo(const hdr_t* h, const granule_t* gr, const scf_t* sr, const int* is_r, const int nz[2], float* xl,
                    float* xr)
 {
+    if (!h->is) {
+        const int n = nz[0] > nz[1] ? nz[0] : nz[1];
+        const float rs2 = 0.70710678118654752f;
+        if (h->ms)
+            for (int i = 0; i < n; i++) {
+                const float m = xl[i], sd = xr[i];
+                xl[i] = (m + sd) * rs2;
+                xr[i] = (m - sd) * rs2;
+            }
+        return;
+    }
     /* is_pos per line (-1: not intensity-coded). */
     int8_t pos[576];
     memset(pos, -1, sizeof pos);
@@ -468,7 +608,94 @@ static void stereo(const hdr_t* h, const granule_t* gr, const scf_t* sr, const i
 
 /* ---- hybrid filterbank -------------------------------------------------------- */
 
-/* Decode-order lines -> 32 subbands x 18 samples, with the channel's overlap. */
+/* The long IMDCT, a[i] = sum_k x[k] cos(pi/72 (2i + 19)(2k + 1)), is y[n] = sum_k x[k] cos(pi/72 (2n + 1)(2k + 1)) for n
+ * from 0 to 17 and nothing else: a = y9..y17, -y17..-y9, -y8..-y0, -y0..-y8. s_dct4[k] has the factors for y9..y16,
+ * -y8..-y1, y17 and -y0, from the standard's table. */
+static float s_dct4[18][20];
+static float s_wlong[4][36];  /* the long windows with those signs */
+static float s_short[6][12];  /* the short IMDCT with its window in it */
+static float s_win[32][16];   /* the synthesis window by output and by age of the row, signs and all (synthesize) */
+static int s_tables_made;
+static void tables_make(void)
+{
+    huff_make();
+    if (__atomic_load_n(&s_tables_made, __ATOMIC_ACQUIRE)) return;
+    for (int k = 0; k < 18; k++) {
+        const float* const c = k_imdct36 + 36 * k;
+        for (int i = 0; i < 8; i++) {
+            s_dct4[k][i] = c[i];
+            s_dct4[k][8 + i] = c[18 + i];
+        }
+        s_dct4[k][16] = c[8];
+        s_dct4[k][17] = c[26];
+    }
+    for (int t = 0; t < 4; t++)
+        for (int i = 0; i < 36; i++) s_wlong[t][i] = i >= 9 && i < 18 ? -k_imdct_window[36 * t + i] : k_imdct_window[36 * t + i];
+    for (int k = 0; k < 6; k++)
+        for (int i = 0; i < 12; i++) s_short[k][i] = k_imdct12[12 * k + i] * k_imdct_window[36 * 2 + i];
+    for (int j = 0; j < 32; j++)
+        for (int i = 0; i < 8; i++) {
+            const float w1 = k_synth_window[64 * i + j], w2 = k_synth_window[64 * i + 32 + j];
+            s_win[j][2 * i] = j < 16 ? w1 : j == 16 ? 0.0f : -w1;
+            s_win[j][2 * i + 1] = -w2;
+        }
+    __atomic_store_n(&s_tables_made, 1, __ATOMIC_RELEASE);
+}
+static void imdct_long(const float* x, const float* w, float* ov, float* o)
+{
+    v4f a0 = { 0 }, a1 = { 0 }, a2 = { 0 }, a3 = { 0 }, a4 = { 0 };
+    for (int k = 0; k < 18; k += 4) {
+        const v4f v = k < 16 ? v4_ld(x + k) : (v4f){ x[16], x[17], 0.0f, 0.0f };
+#define ROW(l) do { const float* const m = s_dct4[k + (l)];                                                     \
+        a0 = V4_MLA(a0, v4_ld(m), v, l); a1 = V4_MLA(a1, v4_ld(m + 4), v, l); a2 = V4_MLA(a2, v4_ld(m + 8), v, l); \
+        a3 = V4_MLA(a3, v4_ld(m + 12), v, l); a4 = V4_MLA(a4, v4_ld(m + 16), v, l); } while (0)
+        ROW(0); ROW(1);
+        if (k == 16) break;
+        ROW(2); ROW(3);
+#undef ROW
+    }
+    const float y17 = a4[0], n0 = a4[1];
+    v4_st(o, v4_ld(ov) + a0 * v4_ld(w));
+    v4_st(o + 4, v4_ld(ov + 4) + a1 * v4_ld(w + 4));
+    o[8] = ov[8] + y17 * w[8];
+    o[9] = ov[9] + y17 * w[9];
+    v4_st(o + 10, v4_ld(ov + 10) + v4_rev(a1) * v4_ld(w + 10));
+    v4_st(o + 14, v4_ld(ov + 14) + v4_rev(a0) * v4_ld(w + 14));
+    v4_st(ov, a2 * v4_ld(w + 18));
+    v4_st(ov + 4, a3 * v4_ld(w + 22));
+    ov[8] = n0 * w[26];
+    ov[9] = n0 * w[27];
+    v4_st(ov + 10, v4_rev(a3) * v4_ld(w + 28));
+    v4_st(ov + 14, v4_rev(a2) * v4_ld(w + 32));
+}
+/* Three short ones, x[6 w + k], of 12 outputs each 6 apart from the 6th sample on. */
+static void imdct_short(const float* x, float* ov, float* o)
+{
+    float z[36] = { 0.0f };
+    for (int w = 0; w < 3; w++, x += 6) {
+        v4f a0 = { 0 }, a1 = { 0 }, a2 = { 0 };
+        const v4f v = v4_ld(x), u = v4_ld(x + 2);
+#define ROW(v, l, k) do { const float* const m = s_short[k]; a0 = V4_MLA(a0, v4_ld(m), v, l); \
+        a1 = V4_MLA(a1, v4_ld(m + 4), v, l); a2 = V4_MLA(a2, v4_ld(m + 8), v, l); } while (0)
+        ROW(v, 0, 0); ROW(v, 1, 1); ROW(v, 2, 2); ROW(v, 3, 3); ROW(u, 2, 4); ROW(u, 3, 5);
+#undef ROW
+        float* const t = z + 6 + 6 * w;
+        v4_st(t, v4_ld(t) + a0);
+        v4_st(t + 4, v4_ld(t + 4) + a1);
+        v4_st(t + 8, v4_ld(t + 8) + a2);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        v4_st(o + i, v4_ld(z + i) + v4_ld(ov + i));
+        v4_st(ov + i, v4_ld(z + 18 + i));
+    }
+    for (int i = 16; i < 18; i++) {
+        o[i] = z[i] + ov[i];
+        ov[i] = z[18 + i];
+    }
+}
+
+/* Decode-order lines -> 32 subbands x 18 samples, with the channel's overlap. The frequency inversion (every other
+ * sample of every other subband changes its sign) is left to the synthesis. */
 static void hybrid(const hdr_t* h, const granule_t* r, const float* xr, int n, dod3_mp3_channel* c, float out[32][18])
 {
     const uint8_t* ws = k_sfb_short[h->sfreq];
@@ -480,11 +707,15 @@ static void hybrid(const hdr_t* h, const granule_t* r, const float* xr, int n, d
      * lin[36..71] had been read unset. */
     memset(lin + long_lines, 0, sizeof(float) * (size_t)(576 - long_lines));
     /* Short part: reorder into [subband][window][6]. */
+    int live = (n + 17) / 18;   /* subbands that hold anything */
     if (long_lines < 576) {
+        if (r->mixed) live = 2;
         int at = long_lines;
         for (int sfb = r->mixed ? 3 : 0; sfb < 13; sfb++) {
             int f = 0;
             for (int b = 0; b < sfb; b++) f += ws[b];
+            if (at >= n) break;
+            live = (f + ws[sfb] + 5) / 6;
             for (int w = 0; w < 3; w++)
                 for (int j = 0; j < ws[sfb]; j++, at++) {
                     const int fr = f + j;                 /* frequency within the window */
@@ -492,19 +723,16 @@ static void hybrid(const hdr_t* h, const granule_t* r, const float* xr, int n, d
                 }
         }
     }
-    /* Subbands that hold anything. */
-    int live = (n + 17) / 18;
-    if (long_lines < 576) live = 32;
     if (live > 32) live = 32;
     /* Alias reduction across long-block subband boundaries. */
     const int aa_end = r->block_type == 2 ? (r->mixed ? 2 : 0) : (live < 32 ? live + 1 : 32);
     for (int sb = 1; sb < aa_end; sb++) {
         float* lo = lin + 18 * sb - 1;
         float* hi = lin + 18 * sb;
-        for (int k = 0; k < 8; k++) {
-            const float bu = lo[-k], bd = hi[k];
-            lo[-k] = bu * k_aa_cs[k] - bd * k_aa_ca[k];
-            hi[k] = bd * k_aa_cs[k] + bu * k_aa_ca[k];
+        for (int k = 0; k < 8; k += 4) {
+            const v4f bu = v4_rev(v4_ld(lo - k - 3)), bd = v4_ld(hi + k), cs = v4_ld(k_aa_cs + k), ca = v4_ld(k_aa_ca + k);
+            v4_st(lo - k - 3, v4_rev(bu * cs - bd * ca));
+            v4_st(hi + k, bd * cs + bu * ca);
         }
     }
     if (aa_end > live) live = aa_end;
@@ -520,42 +748,9 @@ static void hybrid(const hdr_t* h, const granule_t* r, const float* xr, int n, d
         }
         const float* x = lin + 18 * sb;
         const int is_short = r->block_type == 2 && !(r->mixed && sb < 2);
-        float z[36];
-        /* The sums run across the outputs, each in its own order k = 0, 1, ...
-         * as written out one output at a time (the tables are [k][i]): the
-         * same arithmetic, the same results, in vector registers. */
-        if (!is_short) {
-            const int bt = (r->block_type == 2) ? 0 : r->block_type;
-            const float* win = k_imdct_window + 36 * bt;
-            float a[36] = { 0.0f };
-            for (int k = 0; k < 18; k++) {
-                const float xk = x[k];
-                const float* cs = k_imdct36 + 36 * k;
-                for (int i = 0; i < 36; i++) a[i] += xk * cs[i];
-            }
-            for (int i = 0; i < 36; i++) z[i] = a[i] * win[i];
-        } else {
-            const float* win = k_imdct_window + 36 * 2;
-            memset(z, 0, sizeof z);
-            for (int w = 0; w < 3; w++) {
-                const float* xw = x + 6 * w;
-                float a[12] = { 0.0f };
-                for (int k = 0; k < 6; k++) {
-                    const float xk = xw[k];
-                    const float* cs = k_imdct12 + 12 * k;
-                    for (int i = 0; i < 12; i++) a[i] += xk * cs[i];
-                }
-                for (int i = 0; i < 12; i++) z[6 + 6 * w + i] += a[i] * win[i];
-            }
-        }
-        for (int i = 0; i < 18; i++) {
-            o[i] = z[i] + ov[i];
-            ov[i] = z[18 + i];
-        }
+        if (is_short) imdct_short(x, ov, o);
+        else imdct_long(x, s_wlong[r->block_type == 2 ? 0 : r->block_type], ov, o);
     }
-    /* Frequency inversion. */
-    for (int sb = 1; sb < 32; sb += 2)
-        for (int i = 1; i < 18; i += 2) out[sb][i] = -out[sb][i];
 }
 
 /* A sample to 16 bits as lrintf and a clamp to the int16 range made it, on
@@ -564,7 +759,7 @@ static void hybrid(const hdr_t* h, const granule_t* r, const float* xr, int n, d
  * gives what that platform's lrintf gives: Windows' (the UCRT's) 0, except
  * LONG_MIN (so -32768) for 2^31 itself; elsewhere on x86 the conversion's
  * LONG_MIN (so -32768); on ARM a saturated value, and 0 for NaN. */
-static inline int16_t to_pcm(float a)
+static inline __attribute__((unused)) int16_t to_pcm(float a)
 {
     if (a >= -32768.0f && a <= 32767.0f) return (int16_t)(int)__builtin_rintf(a);
 #if defined(_WIN32)
@@ -580,40 +775,105 @@ static inline int16_t to_pcm(float a)
 #endif
 }
 
-/* 18 steps of the synthesis filterbank: 32 samples each, to `pcm`. The sums
- * run across the outputs, each in its own order as written out one output at
- * a time (k_matrix is [k][m]): the same arithmetic and results, in vector
- * registers. */
-static void synthesize(dod3_mp3_channel* c, int pos0, float sub[32][18], int16_t* pcm)
+/* DCT-II, X[m] = sum_k x[k] cos(m (2k + 1) pi / 2N), four at once, by halves (B. G. Lee): of the sums of the ends for the
+ * even m, of their differences over 2 cos for the odd, which are each the sum of two neighbours. */
+INL void dct2_4(const v4f* x, v4f* X)
 {
-    for (int t = 0; t < 18; t++) {
-        const int p = (pos0 + t) & 15;
-        float* X = c->synth[p];
-        float x[32] = { 0.0f };
-        for (int k = 0; k < 32; k++) {
-            const float s = sub[k][t];
-            const float* cs = k_matrix + 32 * k;
-            for (int m = 0; m < 32; m++) x[m] += s * cs[m];
-        }
-        memcpy(X, x, sizeof x);
-        float a[32] = { 0.0f };
-        for (int i = 0; i < 8; i++) {
-            const float* ve = c->synth[(p - 2 * i) & 15];
-            const float* vo = c->synth[(p - 2 * i - 1) & 15];
-            /* first half of an even vector, second half of an odd one */
-            float v1[32], v2[32];
-            for (int j = 0; j < 16; j++) {
-                v1[j] = ve[16 + j];
-                v2[j] = -vo[16 - j];
+    const v4f g0 = x[0] + x[3], g1 = x[1] + x[2];
+    const v4f h0 = (x[0] - x[3]) * 0.541196100146197f, h1 = (x[1] - x[2]) * 1.30656296487638f;
+    const v4f q1 = (h0 - h1) * 0.707106781186548f;
+    X[0] = g0 + g1;
+    X[2] = (g0 - g1) * 0.707106781186548f;
+    X[1] = h0 + h1 + q1;
+    X[3] = q1;
+}
+#define DCT2(N, H, ...)                                                                    \
+INL void dct2_##N(const v4f* x, v4f* X)                                                    \
+{                                                                                          \
+    static const float c[H] = { __VA_ARGS__ };                                             \
+    v4f g[H], h[H], G[H], Q[H];                                                            \
+    _Pragma("GCC unroll 16")                                                               \
+    for (int k = 0; k < H; k++) { g[k] = x[k] + x[N - 1 - k]; h[k] = (x[k] - x[N - 1 - k]) * c[k]; } \
+    dct2_##H(g, G);                                                                        \
+    dct2_##H(h, Q);                                                                        \
+    _Pragma("GCC unroll 16")                                                               \
+    for (int k = 0; k < H; k++) { X[2 * k] = G[k]; X[2 * k + 1] = k < H - 1 ? Q[k] + Q[k + 1] : Q[k]; } \
+}
+DCT2(8, 4, 0.509795579104159f, 0.601344886935045f, 0.899976223136416f, 2.56291544774151f)
+DCT2(16, 8, 0.502419286188156f, 0.522498614939689f, 0.566944034816358f, 0.646821783359990f, 0.788154623451250f,
+     1.06067768599035f, 1.72244709823833f, 5.10114861868916f)
+DCT2(32, 16, 0.500602998235196f, 0.505470959897544f, 0.515447309922625f, 0.531042591089784f, 0.553103896034445f,
+     0.582934968206134f, 0.622504123035665f, 0.674808341455006f, 0.744536271002299f, 0.839349645415527f,
+     0.972568237861961f, 1.16943993343288f, 1.48416461631417f, 2.05778100995341f, 3.40760841846872f, 10.1900081235480f)
+
+/* The synthesis filterbank, 18 steps of 32 samples to `pcm`, four steps at a time and one lane each. X[m] is row m of
+ * the steps' vectors, at X[m][16 + t] for step t and before it the last 16 of the granule before. A step's output j is
+ *     sum over i = 0..7 of  +-X[16 + j][t - 2i] w1[i][j]  -  X[16 - j][t - 2i - 1] w2[i][j]
+ * and output 32 - j takes the same two rows (s_win has the products' factors by age). */
+#define HIST 16
+static void synthesize(float X[32][HIST + 36 + 4], int t0, float sub[32][18], int16_t* pcm)
+{
+    static const uint32_t k_flip[4] = { 0, 0x80000000u, 0, 0x80000000u };   /* the frequency inversion */
+    uint32_t flip[4] __attribute__((aligned(16)));
+    memcpy(flip, k_flip, sizeof flip);
+    typedef uint32_t v4u __attribute__((vector_size(16)));
+    v4u fl;
+    memcpy(&fl, flip, 16);
+    for (int t = 0; t < 18; t += 4) {
+        v4f s[32], x[32];
+        for (int k = 0; k < 32; k += 2) {
+            if (t < 16) {
+                s[k] = v4_ld(sub[k] + t);
+                s[k + 1] = (v4f)((v4u)v4_ld(sub[k + 1] + t) ^ fl);
+            } else {
+                s[k] = (v4f){ sub[k][16], sub[k][17], 0.0f, 0.0f };
+                s[k + 1] = (v4f){ sub[k + 1][16], -sub[k + 1][17], 0.0f, 0.0f };
             }
-            v1[16] = 0.0f;
-            for (int j = 17; j < 32; j++) v1[j] = -ve[48 - j];
-            for (int j = 16; j < 32; j++) v2[j] = -vo[j - 16];
-            const float* w1 = k_synth_window + 64 * i;
-            const float* w2 = w1 + 32;
-            for (int j = 0; j < 32; j++) a[j] += v1[j] * w1[j] + v2[j] * w2[j];
         }
-        for (int j = 0; j < 32; j++) pcm[32 * t + j] = to_pcm(a[j]);
+        dct2_32(s, x);
+        for (int m = 0; m < 32; m++) v4_st(X[m] + HIST + t0 + t, x[m]);   /* (the last two of four are written again) */
+        v4f a[32];
+        const int at = HIST + t0 + t;
+        /* outputs j and 32 - j, j + 1 and 31 - j */
+        for (int j = 0; j < 16; j += 2) {
+            const int j0 = j, j1 = j ? 32 - j : 16, j2 = j + 1, j3 = 31 - j;
+            const float *const w0 = s_win[j0], *const w1 = s_win[j1], *const w2 = s_win[j2], *const w3 = s_win[j3];
+            const float *const p = X[16 + j] + at, *const q = X[16 - j] + at, *const u = X[17 + j] + at, *const v = X[15 - j] + at;
+            const float *const q1 = j ? q : X[0] + at;       /* output 16: row 0 (and no other), where 0 has row 16 twice */
+            v4f b0 = { 0 }, b1 = { 0 }, b2 = { 0 }, b3 = { 0 };
+            for (int i = 0; i < 16; i += 4) {
+                const v4f c0 = v4_ld(w0 + i), c1 = v4_ld(w1 + i), c2 = v4_ld(w2 + i), c3 = v4_ld(w3 + i);
+                v4f e = v4_ld(p - i), f = v4_ld(u - i);
+                b0 = V4_MLA(b0, e, c0, 0); b1 = V4_MLA(b1, e, c1, 0); b2 = V4_MLA(b2, f, c2, 0); b3 = V4_MLA(b3, f, c3, 0);
+                e = v4_ld(q - i - 1); f = v4_ld(v - i - 1);
+                b0 = V4_MLA(b0, e, c0, 1); b1 = V4_MLA(b1, j ? e : v4_ld(q1 - i - 1), c1, 1);
+                b2 = V4_MLA(b2, f, c2, 1); b3 = V4_MLA(b3, f, c3, 1);
+                e = v4_ld(p - i - 2); f = v4_ld(u - i - 2);
+                b0 = V4_MLA(b0, e, c0, 2); b1 = V4_MLA(b1, e, c1, 2); b2 = V4_MLA(b2, f, c2, 2); b3 = V4_MLA(b3, f, c3, 2);
+                e = v4_ld(q - i - 3); f = v4_ld(v - i - 3);
+                b0 = V4_MLA(b0, e, c0, 3); b1 = V4_MLA(b1, j ? e : v4_ld(q1 - i - 3), c1, 3);
+                b2 = V4_MLA(b2, f, c2, 3); b3 = V4_MLA(b3, f, c3, 3);
+            }
+            a[j0] = b0; a[j1] = b1; a[j2] = b2; a[j3] = b3;
+        }
+        int16_t* const o = pcm + 32 * t;
+#if defined(__aarch64__)
+        for (int j = 0; j < 32; j += 4) {
+            /* to the nearest, ties to even, NaN 0, held to the 16 bits' range: to_pcm. Then lanes to rows. */
+            const int16x8_t n = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(a[j])), vqmovn_s32(vcvtnq_s32_f32(a[j + 2])));
+            const int16x8_t k = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(a[j + 1])), vqmovn_s32(vcvtnq_s32_f32(a[j + 3])));
+            const int32x4_t l = vreinterpretq_s32_s16(vzip1q_s16(n, k)), h = vreinterpretq_s32_s16(vzip2q_s16(n, k));
+            const int32x4_t t01 = vzip1q_s32(l, h), t23 = vzip2q_s32(l, h);
+            vst1_s16(o + j, vreinterpret_s16_s32(vget_low_s32(t01)));
+            vst1_s16(o + 32 + j, vreinterpret_s16_s32(vget_high_s32(t01)));
+            if (t == 16) continue;
+            vst1_s16(o + 64 + j, vreinterpret_s16_s32(vget_low_s32(t23)));
+            vst1_s16(o + 96 + j, vreinterpret_s16_s32(vget_high_s32(t23)));
+        }
+#else
+        for (int j = 0; j < 32; j++)
+            for (int l = 0; l < (t == 16 ? 2 : 4); l++) o[32 * l + j] = to_pcm(a[j][l]);
+#endif
     }
 }
 
@@ -623,6 +883,7 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
 {
     hdr_t h;
     if (!parse_header(frame, &h)) return -1;
+    tables_make();
     const int side_at = 4 + (h.crc ? 2 : 0), md_at = side_at + h.side_bytes;
     const int md_len = h.bytes - md_at;
     if (md_len < 0) return -1;
@@ -642,7 +903,7 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
     /* Main data: the reservoir's last mdb bytes, then this frame's. The
      * buffer is zero past the end, so a corrupt length reads zeros. */
     enum { CAP = 8192 };   /* main data is at most 511 + 1441 bytes; the rest absorbs overruns */
-    uint8_t md[CAP + 8];
+    uint8_t md[CAP + 16];
     int have = d->reserv_len;
     if (have < 0 || have > 511) have = 0;
     const int ok = mdb <= have;
@@ -652,7 +913,7 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
         memcpy(md + mdb, frame + md_at, (size_t)md_len);
         total = mdb + md_len;
     }
-    memset(md + total, 0, (size_t)(CAP + 8 - total));
+    memset(md + total, 0, (size_t)(CAP + 16 - total));
     /* The next frame's reservoir: the main data stream's last 511 bytes. */
     uint8_t keep[512];
     int keep_len;
@@ -676,6 +937,9 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
         memset(scf, 0, sizeof scf);
         int is[2][576];
         float xr[2][576];
+        float X[2][32][HIST + 36 + 4];
+        for (int ch = 0; ch < h.nch; ch++)
+            for (int m = 0; m < 32; m++) memcpy(X[ch][m], d->ch[ch].synth[m], sizeof d->ch[ch].synth[m]);
         for (int g = 0; g < h.granules; g++) {
             int nz[2] = { 0, 0 };
             for (int ch = 0; ch < h.nch; ch++) {
@@ -688,8 +952,9 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
                 else
                     read_scalefactors_lsf(&b, &h, r, ch, &scf[ch]);
                 if (b.pos > end) b.pos = end;
-                nz[ch] = read_huffman(&b, end, &h, r, is[ch]);
-                requantize(&h, r, &scf[ch], is[ch], nz[ch], xr[ch]);
+                int most;
+                nz[ch] = read_huffman(&b, end, &h, r, is[ch], &most);
+                requantize(&h, r, &scf[ch], is[ch], nz[ch], most, xr[ch]);
             }
             if (h.nch == 2 && (h.ms || h.is)) {
                 stereo(&h, gr[g], &scf[1], is[1], nz, xr[0], xr[1]);
@@ -701,10 +966,11 @@ int dod3_mp3_decode(dod3_mp3* d, const uint8_t* frame, int16_t* out[2], dod3_mp3
             for (int ch = 0; ch < h.nch; ch++) {
                 float sub[32][18];
                 hybrid(&h, &gr[g][ch], xr[ch], nz[ch], &d->ch[ch], sub);
-                synthesize(&d->ch[ch], d->synth_pos, sub, out[ch] + 576 * g);
+                synthesize(X[ch], 18 * g, sub, out[ch] + 576 * g);
             }
-            d->synth_pos = (d->synth_pos + 18) & 15;
         }
+        for (int ch = 0; ch < h.nch; ch++)
+            for (int m = 0; m < 32; m++) memcpy(d->ch[ch].synth[m], X[ch][m] + 18 * h.granules, sizeof d->ch[ch].synth[m]);
     }
     memcpy(d->reserv, keep, (size_t)keep_len);
     d->reserv_len = keep_len;

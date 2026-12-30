@@ -322,13 +322,15 @@ src/game/archive_native.cpp
         -O2 -g0 -ffp-contract=off -fno-math-errno
         -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-sign-compare
     )
+    # Extra flags for the lifted PPU and SPU code alone, after its -O2 (to try: -DDRK_LIFT_OPT=-O3)
+    set(DRK_LIFT_OPT "" CACHE STRING "extra compiler flags for the lifted code")
     if(DRK_HAVE_LIFTED)
         set_source_files_properties(${DRK_LIFTED_SOURCES} PROPERTIES
-            COMPILE_OPTIONS "-w;-g0;-ffp-contract=off;-fno-math-errno"
+            COMPILE_OPTIONS "-w;-g0;-ffp-contract=off;-fno-math-errno;${DRK_LIFT_OPT}"
         )
         if(DRK_SPU_REGIONS_SOURCES)
             set_source_files_properties(${DRK_SPU_REGIONS_SOURCES} PROPERTIES
-                COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off;-w;-g0"
+                COMPILE_OPTIONS "-O2;-frounding-math;-ffp-contract=off;-w;-g0;${DRK_LIFT_OPT}"
                 COMPILE_DEFINITIONS "SPU_REGIONS_NEON"
             )
         endif()
@@ -474,6 +476,10 @@ src/game/archive_native.cpp
         "${UAM_OBJECT}"
     )
     add_dependencies(drakengard_nx uam_link)
+    set_property(TARGET drakengard_nx APPEND PROPERTY LINK_DEPENDS "${CMAKE_BINARY_DIR}/switch.specs")   # names the linker script
+    if(DRK_ORDER)
+        set_property(TARGET drakengard_nx APPEND PROPERTY LINK_DEPENDS "${DRK_ORDER}")   # (cmake/switch-devkitA64.cmake)
+    endif()
     set_target_properties(drakengard_nx PROPERTIES
         OUTPUT_NAME "drakengard_nx"
         SUFFIX ".elf"
@@ -553,14 +559,20 @@ src/game/archive_native.cpp
         "${NRO_FILE}"
         "--nacp=${NACP_FILE}"
     )
-    if(NX_DEFAULT_ICON AND EXISTS "${NX_DEFAULT_ICON}")
-        list(APPEND _ELF2NRO_ARGS "--icon=${NX_DEFAULT_ICON}")
+    # A local icon (256x256 baseline JPEG) if there is one, else libnx's. out/ is git-ignored: artwork stays out of the repo.
+    set(NRO_ICON "${CMAKE_SOURCE_DIR}/out/icon/icon.jpg")
+    if(NOT EXISTS "${NRO_ICON}")
+        set(NRO_ICON "${NX_DEFAULT_ICON}")
+    endif()
+    if(NRO_ICON AND EXISTS "${NRO_ICON}")
+        list(APPEND _ELF2NRO_ARGS "--icon=${NRO_ICON}")
+        set(_NRO_ICON_DEP "${NRO_ICON}")
     endif()
 
     add_custom_command(
         OUTPUT "${NRO_FILE}"
         COMMAND "${NX_ELF2NRO_EXE}" ${_ELF2NRO_ARGS}
-        DEPENDS drakengard_nx "${NACP_FILE}"
+        DEPENDS drakengard_nx "${NACP_FILE}" ${_NRO_ICON_DEP}
         COMMENT "Packaging Nintendo Switch homebrew NRO: drakengard_nx.nro"
         VERBATIM
     )

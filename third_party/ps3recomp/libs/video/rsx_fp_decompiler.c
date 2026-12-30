@@ -10,6 +10,7 @@
  */
 
 #include <stdlib.h>
+#include <math.h>
 #include "rsx_fp_decompiler.h"
 #include <stdio.h>
 #include <string.h>
@@ -738,6 +739,7 @@ rsx_fp_decompile_stats g_rsx_fp_stats;
  * rsx_fp_set_shadow_units in the header. */
 static u32 s_shadow_mask;
 static u8  s_shadow_func[16];
+static u32 s_shadow_sampler;   /* the units whose sampler makes the comparison */
 
 /* Unnormalised (texel-addressed) units for the next decompile; see
  * rsx_fp_set_unnorm_units in the header. */
@@ -812,7 +814,11 @@ void rsx_fp_set_texel_ops_dynamic(int on)
 void rsx_fp_set_shadow_units(u32 mask, const u8* funcs)
 {
     s_shadow_mask = mask & 0xFFFFu;
-    for (u32 u = 0; u < 16; u++) s_shadow_func[u] = funcs ? (u8)(funcs[u] & 7u) : 0;
+    s_shadow_sampler = 0;
+    for (u32 u = 0; u < 16; u++) {
+        s_shadow_func[u] = funcs ? (u8)(funcs[u] & 7u) : 0;
+        if (funcs && (funcs[u] & RSX_FP_SHADOW_SAMPLER)) s_shadow_sampler |= (mask & 0xFFFFu) & (1u << u);
+    }
 }
 
 /* Volume (3D texture) units for the next decompile; see
@@ -828,15 +834,195 @@ static const char* fp_shadow_op(u32 f)
     return op[f & 7u];
 }
 
+/* ---- What a register's component can hold --------------------------------
+ *
+ * The precision fields (OPDEST bits 22-23, SRC1's 19-27) become two min/max
+ * instructions a component, on nearly every write to a half register, and
+ * most of them can change nothing. The walk below keeps an interval for each
+ * component of both register files, and the text leaves out
+ *   - a clamp to [-2, 2], [-1, 1] or [0, 1] of a value already in there;
+ *   - a clamp to the half range (65504) of a value that is a number: that
+ *     clamp keeps the infinity of a 1/0 out of what follows, and the results
+ *     of such operations (RCP, RSQ, DIV, POW, EX2, ...), and whatever is made
+ *     of one, still get it. FIN stands for "a number, however large".
+ * A program with a loop is left as it was. RSX_FP_LEAN=0 clamps everywhere. */
+typedef struct { float lo, hi; } Rng;
+#define RNG_FIN 1.0e30f
+
+static Rng rng(float lo, float hi) { Rng r = { lo, hi }; return r; }
+static Rng rng_any(void) { return rng(-INFINITY, INFINITY); }
+static Rng rng_num(void) { return rng(-RNG_FIN, RNG_FIN); }
+static int rng_is_num(Rng a) { return a.lo >= -RNG_FIN && a.hi <= RNG_FIN; }
+static int rng_in(Rng a, float lo, float hi) { return a.lo >= lo && a.hi <= hi; }
+/* A number stays one: no product or sum here comes near the end of the float range. */
+static Rng rng_cap(float lo, float hi)
+{
+    if (lo < -RNG_FIN) lo = -RNG_FIN;
+    if (hi >  RNG_FIN) hi =  RNG_FIN;
+    return rng(lo, hi);
+}
+static Rng rng_join(Rng a, Rng b) { return rng(a.lo < b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi); }
+static Rng rng_neg(Rng a) { return rng(-a.hi, -a.lo); }
+static Rng rng_abs(Rng a)
+{
+    if (a.lo >= 0.0f) return a;
+    if (a.hi <= 0.0f) return rng_neg(a);
+    return rng(0.0f, -a.lo > a.hi ? -a.lo : a.hi);
+}
+/* min(max(a, lo), hi), which also makes a number of anything. */
+static Rng rng_clamp(Rng a, float lo, float hi)
+{
+    if (a.lo != a.lo || a.hi != a.hi) return rng(lo, hi);
+    const float l = a.lo < lo ? lo : a.lo > hi ? hi : a.lo;
+    const float h = a.hi > hi ? hi : a.hi < lo ? lo : a.hi;
+    return rng(rng_is_num(a) ? l : lo, rng_is_num(a) ? h : hi);
+}
+static Rng rng_add(Rng a, Rng b)
+{
+    return rng_is_num(a) && rng_is_num(b) ? rng_cap(a.lo + b.lo, a.hi + b.hi) : rng_any();
+}
+static Rng rng_mul(Rng a, Rng b)
+{
+    if (!rng_is_num(a) || !rng_is_num(b)) return rng_any();
+    const double p[4] = { (double)a.lo * b.lo, (double)a.lo * b.hi, (double)a.hi * b.lo, (double)a.hi * b.hi };
+    double lo = p[0], hi = p[0];
+    for (int i = 1; i < 4; i++) { if (p[i] < lo) lo = p[i]; if (p[i] > hi) hi = p[i]; }
+    return rng_cap(lo < -RNG_FIN ? -RNG_FIN : (float)lo, hi > RNG_FIN ? RNG_FIN : (float)hi);
+}
+/* A min or max returns the other operand for a NaN, so it bounds even "anything" on its side. */
+static Rng rng_min(Rng a, Rng b) { return rng(a.lo < b.lo ? a.lo : b.lo, a.hi < b.hi ? a.hi : b.hi); }
+static Rng rng_max(Rng a, Rng b) { return rng(a.lo > b.lo ? a.lo : b.lo, a.hi > b.hi ? a.hi : b.hi); }
+
+/* One operand's four components after its swizzle and abs, before its precision clamp and its sign. */
+static void rng_operand(const Src* s, u32 input_src, const Rng file[2][48][4], Rng v[4])
+{
+    for (int i = 0; i < 4; i++) {
+        if (s->type == FP_REG_TYPE_TEMP)
+            v[i] = s->index < 48u ? file[s->half][s->index][s->swz[i] == 'x' ? 0 : s->swz[i] == 'y' ? 1 : s->swz[i] == 'z' ? 2 : 3]
+                                  : rng_any();
+        else if (s->type == FP_REG_TYPE_INPUT && input_src == 0xEu)
+            v[i] = rng(-1.0f, 1.0f);   /* FACING */
+        else
+            v[i] = rng_num();          /* an interpolated value, an inline constant */
+        if (s->abs && s->prec != 4) v[i] = rng_abs(v[i]);
+    }
+}
+
+/* Applies the operand's precision clamp and sign to v; 1 when the clamp changes nothing in the components `used`. */
+static int rng_operand_done(const Src* s, u32 used, Rng v[4])
+{
+    static const float at[5][2] = { { 0, 0 }, { -65504.0f, 65504.0f }, { -2.0f, 2.0f }, { -1.0f, 1.0f }, { 0.0f, 1.0f } };
+    const int p = s->prec >= 1 && s->prec <= 4 ? s->prec : 0;
+    int idle = p != 0;
+    for (int i = 0; p && i < 4; i++)
+        if (((used >> i) & 1u) && !rng_in(v[i], at[p][0], at[p][1]) &&
+            !(p == 1 && s->type == FP_REG_TYPE_TEMP && s->half && rng_is_num(v[i]))) idle = 0;
+    for (int i = 0; i < 4; i++) {
+        if (p && !idle) v[i] = rng_clamp(v[i], at[p][0], at[p][1]);
+        if (s->abs && p == 4) v[i] = rng_abs(v[i]);
+        if (s->negate) v[i] = rng_neg(v[i]);
+    }
+    return idle;
+}
+
+/* The components of operand n (0-2) that decide the components `mask` of the result. */
+static u32 rng_used(u32 opcode, int n, u32 mask)
+{
+    switch (opcode) {
+    case OP_MOV: case OP_MUL: case OP_ADD: case OP_MAD: case OP_MIN: case OP_MAX: case OP_FRC: case OP_FLR:
+    case OP_SLT: case OP_SGE: case OP_SLE: case OP_SGT: case OP_SNE: case OP_SEQ: case OP_LRP: case OP_DDX: case OP_DDY:
+        return mask;
+    case OP_DP3: case OP_NRM: return 7u;
+    case OP_DP2: return 3u;
+    case OP_RCP: case OP_RSQ: case OP_EX2: case OP_LG2: case OP_COS: case OP_SIN: case OP_POW: return 1u;
+    case OP_DIV: case OP_DIVSQ: return n == 0 ? mask : 1u;
+    default: return 15u;
+    }
+}
+
+static Rng rng_dot(const Rng a[4], const Rng b[4], int n, int same)
+{
+    Rng t = rng_mul(a[0], b[0]);
+    for (int i = 1; i < n; i++) t = rng_add(t, rng_mul(a[i], b[i]));
+    if (same && t.lo < 0.0f && rng_is_num(t)) t.lo = 0.0f;
+    return t;
+}
+
+/* The result's four components (before its scale, saturate and clamp). */
+static void rng_result(u32 opcode, const Rng a[4], const Rng b[4], const Rng c[4], int same_ab, int is_shadow, int bx2, Rng v[4])
+{
+    const Rng one = rng(1.0f, 1.0f), unit = rng(0.0f, 1.0f), sign = rng(-1.0f, 1.0f);
+    for (int i = 0; i < 4; i++) {
+        switch (opcode) {
+        case OP_MOV: v[i] = a[i]; break;
+        case OP_MUL: v[i] = rng_mul(a[i], b[i]); if (same_ab && rng_is_num(v[i]) && v[i].lo < 0.0f) v[i].lo = 0.0f; break;
+        case OP_ADD: v[i] = rng_add(a[i], b[i]); break;
+        case OP_MAD: v[i] = rng_add(rng_mul(a[i], b[i]), c[i]); break;
+        case OP_DP2: v[i] = rng_dot(a, b, 2, same_ab); break;
+        case OP_DP3: v[i] = rng_dot(a, b, 3, same_ab); break;
+        case OP_DP4: v[i] = rng_dot(a, b, 4, same_ab); break;
+        case OP_MIN: v[i] = rng_min(a[i], b[i]); break;
+        case OP_MAX: v[i] = rng_max(a[i], b[i]); break;
+        case OP_FRC: v[i] = rng_is_num(a[i]) ? unit : rng_any(); break;
+        case OP_FLR: v[i] = rng_is_num(a[i]) ? rng_cap(floorf(a[i].lo), floorf(a[i].hi)) : rng_any(); break;
+        case OP_SLT: case OP_SGE: case OP_SLE: case OP_SGT: case OP_SNE: case OP_SEQ: v[i] = unit; break;
+        case OP_COS: case OP_SIN: v[i] = rng_is_num(a[0]) ? sign : rng_any(); break;
+        case OP_NRM:
+            v[i] = i == 3 ? one : rng_is_num(a[0]) && rng_is_num(a[1]) && rng_is_num(a[2]) ? sign : rng_any(); break;
+        case OP_DDX: case OP_DDY:
+            v[i] = rng_is_num(a[i]) ? rng_cap(a[i].lo - a[i].hi, a[i].hi - a[i].lo) : rng_any(); break;
+        case OP_EX2: v[i] = rng_is_num(a[0]) && a[0].hi <= 64.0f ? rng(0.0f, exp2f(a[0].hi)) : rng_any(); break;
+        case OP_LRP:   /* lerp(c, b, a) */
+            v[i] = !rng_is_num(b[i]) || !rng_is_num(c[i]) ? rng_any()
+                 : rng_in(a[i], 0.0f, 1.0f) ? rng_join(b[i], c[i])
+                 : rng_add(c[i], rng_mul(a[i], rng_add(b[i], rng_neg(c[i])))); break;
+        case OP_TEX: case OP_TXP: case OP_TXB: case OP_TXL: case OP_TXD:
+            v[i] = is_shadow ? unit : rng_num(); (void)bx2; break;
+        case OP_UP4UB: case OP_UPG: case OP_UP2US: v[i] = unit; break;
+        case OP_UP4B: v[i] = sign; break;
+        default: v[i] = rng_any(); break;
+        }
+    }
+}
+
+int g_rsx_fp_lean = -1;   /* RSX_FP_LEAN; a host may switch it in a run */
+
+/* 1 for a program with a loop, whose registers the straight walk above cannot follow. */
+static int fp_has_loop(const u8* ucode, u32 max_bytes)
+{
+    for (u32 off = 0; off + 16 <= max_bytes;) {
+        const u32 w0 = rsx_fp_read_word(ucode + off), w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8), w3 = rsx_fp_read_word(ucode + off + 12);
+        off += 16;
+        if (w2 & FP_BRANCH) {
+            const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
+            if (op != 0x02u) return 1;   /* all but IFE */
+        } else if (((w1 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+                   ((w2 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST ||
+                   ((w3 & FP_REG_TYPE_MASK) >> FP_REG_TYPE_SHIFT) == FP_REG_TYPE_CONST) {
+            off += 16;
+        }
+        if (w0 & FP_END) break;
+    }
+    return 0;
+}
+
 static int rsx_fp_decompile_internal(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask, u32 d2c_mask,
     int buffered, char* out, u32 out_size, u32* out_constant_count)
 {
     if (!ucode || !out || out_size == 0) return -1;
+    if (g_rsx_fp_lean < 0) { const char* e = getenv("RSX_FP_LEAN"); g_rsx_fp_lean = !(e && e[0] == '0'); }
+    const int lean = g_rsx_fp_lean && !fp_has_loop(ucode, max_bytes);
+    int unclamped = 0;           /* a clamp to the half range was left out */
+    static Rng file[2][48][4];   /* (not reentrant, as the unit state) */
+    memset(file, 0, sizeof file);   /* the text zeroes both files */
     memset(&g_rsx_fp_stats, 0, sizeof g_rsx_fp_stats);
     /* Cube, volume, and depth-as-color units are declared on their own t-register;
      * with none the 2D array keeps every 2D-only program byte-identical. */
-    const u32 tex_sep_mask = tex_cube_mask | s_vol_mask | d2c_mask;
+    u32 tex_sep_mask = tex_cube_mask | s_vol_mask | d2c_mask;
+    for (u32 u = 0; u < 16; u++)   /* a comparing sampler goes with a texture declared by itself (bit 31: no unit's) */
+        if ((s_shadow_sampler >> u) & 1u) tex_sep_mask |= 0x80000000u;
 
     u32 buffered_constant_count = 0;
     if (buffered) {
@@ -1004,6 +1190,17 @@ static int rsx_fp_decompile_internal(
          * (RPCS3 RSXFragmentProgram.h SRC2); on a branch the word is an
          * address instead. */
         const int persp = !is_branch && (w3 >> 31) != 0;
+        Rng ra[4], rb[4], rc[4];
+        if (lean && !is_branch) {
+            u32 dm = (w0 >> FP_OUT_MASK_SHIFT) & 15u;
+            if (!dm) dm = 15u;
+            rng_operand(&s0, input_src, (const Rng (*)[48][4])file, ra);
+            rng_operand(&s1, input_src, (const Rng (*)[48][4])file, rb);
+            rng_operand(&s2, input_src, (const Rng (*)[48][4])file, rc);
+            if (rng_operand_done(&s0, rng_used(opcode, 0, dm), ra)) s0.prec = 0;
+            if (rng_operand_done(&s1, rng_used(opcode, 1, dm), rb)) s1.prec = 0;
+            if (rng_operand_done(&s2, rng_used(opcode, 2, dm), rc)) s2.prec = 0;
+        }
         char a[200], b[200], c[200];
         emit_src(
             &s0, input_src, persp, k, has_k, buffered, constant_slot,
@@ -1166,7 +1363,10 @@ static int rsx_fp_decompile_internal(
          * HDR scene as large negative colours, black blocks once the bloom
          * and tone map had spread them. */
         case OP_NRM:
-            snprintf(rhs, sizeof(rhs), "float4(length((%s).xyz) > 0.0 ? normalize((%s).xyz) : (%s).xyz, 1.0)", a, a, a);
+            if (lean)   /* the same, without the square root of its own and the choice: 0 stays 0 times a number */
+                snprintf(rhs, sizeof(rhs), "float4((%s).xyz * rsqrt(max(dot((%s).xyz, (%s).xyz), 1e-37)), 1.0)", a, a, a);
+            else
+                snprintf(rhs, sizeof(rhs), "float4(length((%s).xyz) > 0.0 ? normalize((%s).xyz) : (%s).xyz, 1.0)", a, a, a);
             break;
         case OP_LRP: snprintf(rhs, sizeof(rhs), "lerp((%s), (%s), (%s))", c, b, a); break;
         /* Lighting coefficients: (1, y, y > 0 ? 2^w : 0, 1) (RPCS3
@@ -1391,6 +1591,28 @@ static int rsx_fp_decompile_internal(
              * and the interior washed out to white. RSX_NO_FP_PREC=1 off. */
             static int no_prec = -1;
             if (no_prec < 0) no_prec = getenv("RSX_NO_FP_PREC") ? 1 : 0;
+            const u32 res_scale = (w2 >> 28) & 0x7u;
+            /* What the result can be, and so whether its clamp can do anything. */
+            u32 dm = (w0 >> FP_OUT_MASK_SHIFT) & 15u;
+            if (!dm) dm = 15u;
+            Rng rv[4];
+            int idle_sat = 0, idle_x12 = 0, idle_x9 = 0, idle_half = 0;
+            if (lean) {
+                static const float k_scale[8] = { 1.0f, 2.0f, 4.0f, 8.0f, 1.0f, 0.5f, 0.25f, 0.125f };
+                rng_result(opcode, ra, rb, rc, !strcmp(a, b),
+                           is_tex_op && ((s_shadow_mask >> tex_unit) & 1u), bx2, rv);
+                idle_sat = idle_x12 = idle_x9 = idle_half = 1;
+                for (int i = 0; i < 4; i++) {
+                    rv[i] = rng_mul(rv[i], rng(k_scale[res_scale], k_scale[res_scale]));
+                    if (!((dm >> i) & 1u)) continue;
+                    if (!rng_in(rv[i], 0.0f, 1.0f))   idle_sat = 0;
+                    if (!rng_in(rv[i], -2.0f, 2.0f))  idle_x12 = 0;
+                    if (!rng_in(rv[i], -1.0f, 1.0f))  idle_x9 = 0;
+                    if (!rng_is_num(rv[i]))           idle_half = 0;
+                }
+                if (idle_sat) sat = "";
+            }
+            float cl_lo = (w0 & FP_OUT_SAT) ? 0.0f : 0.0f, cl_hi = (w0 & FP_OUT_SAT) ? 1.0f : 0.0f;
             if (!(w0 & FP_OUT_SAT) && !no_prec) {
                 const u32 prec = (w0 >> 22) & 3u;
                 int exempt = 0;
@@ -1405,11 +1627,21 @@ static int rsx_fp_decompile_internal(
                 default: break;
                 }
                 if (!exempt) {
-                    if (prec == 2) sat = " _v = clamp(_v, -2.0, 2.0);";
-                    else if (prec == 3) sat = " _v = clamp(_v, -1.0, 1.0);";
-                    else if (prec == 1 && dst_half) sat = " _v = clamp(_v, -65504.0, 65504.0);";
+                    if (prec == 2) { if (!idle_x12) { sat = " _v = clamp(_v, -2.0, 2.0);"; cl_lo = -2.0f; cl_hi = 2.0f; } }
+                    else if (prec == 3) { if (!idle_x9) { sat = " _v = clamp(_v, -1.0, 1.0);"; cl_lo = -1.0f; cl_hi = 1.0f; } }
+                    else if (prec == 1 && dst_half) {
+                        if (idle_half) unclamped = 1;
+                        else { sat = " _v = clamp(_v, -65504.0, 65504.0);"; cl_lo = -65504.0f; cl_hi = 65504.0f; }
+                    }
                 }
             }
+            if (lean && has_dest && !is_never && dst_idx < 48u)
+                for (int i = 0; i < 4; i++) {
+                    if (!((dm >> i) & 1u)) continue;
+                    const Rng nv = cl_hi != cl_lo ? rng_clamp(rv[i], cl_lo, cl_hi) : rv[i];
+                    Rng* const at = &file[dst_half][dst_idx][i];
+                    *at = is_uncond && n_blk == 0 ? nv : rng_join(*at, nv);   /* the write may not happen */
+                }
             /* NV40 per-instruction result-scale modifier (SRC1 word bits
              * 28-30): 1/2/3 = *2/*4/*8, 5/6/7 = /2//4//8; applied to the
              * result BEFORE saturate (RPCS3 FragmentProgramDecompiler.cpp
@@ -1417,7 +1649,6 @@ static int rsx_fp_decompile_internal(
              * until s32: draw 1625's two-tap box filter (÷2 on the final
              * ADD) summed unaveraged -- the flat 2x composite gain behind
              * the whiteout/overbright class (scratch/s32_gain_hunt.md). */
-            u32 res_scale = (w2 >> 28) & 0x7u;
             static const char* scale_txt[8] = { "", " * 2.0", " * 4.0", " * 8.0",
                                                 "", " / 2.0", " / 4.0", " / 8.0" };
 
@@ -1528,12 +1759,17 @@ static int rsx_fp_decompile_internal(
             out_puts(&o, "    { float4 _d = _rsx_dbg; _d.w = 1.0;"
                          " r[0] = _d; h[0] = _d; }\n");
     }
+    /* A number beyond the half range would be an infinity in an FP16 target, and in the bloom made of it: with the
+     * clamps on the way left out, the first colour gets one. */
+    int bound = 0;
+    for (int i = 0; unclamped && i < 4; i++)
+        if (file[half_exports][0][i].hi > 65504.0f) bound = 1;
     if (targets == 1) {
-        char tail[160];
+        char tail[200];
         snprintf(tail, sizeof(tail),
                  "    float4 _o = %s[0];\n%s"
-                 "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file,
-                 s_sat_alpha ? "    _o.w = saturate(_o.w);\n" : "");
+                 "    return (_o == _o) ? %s : (float4)0;\n}\n", export_file,
+                 s_sat_alpha ? "    _o.w = saturate(_o.w);\n" : "", bound ? "min(_o, 65504.0)" : "_o");
         out_puts(&o, tail);
     } else {
         /* Multiple render targets. The NaN guard is per target: a poisoned
@@ -1544,10 +1780,10 @@ static int rsx_fp_decompile_internal(
             char line[240];
             snprintf(line, sizeof(line),
                      "    float4 _o%u = %s[%u];\n%s"
-                     "    _out.t%u = (_o%u == _o%u) ? _o%u : (float4)0;\n",
+                     "    _out.t%u = (_o%u == _o%u) ? %s_o%u%s : (float4)0;\n",
                      t, export_file, fp_export_reg[half_exports][t],
                      (s_sat_alpha && t == 0) ? "    _o0.w = saturate(_o0.w);\n" : "",
-                     t, t, t, t);
+                     t, t, t, bound && t == 0 ? "min(" : "", t, bound && t == 0 ? ", 65504.0)" : "");
             out_puts(&o, line);
         }
         out_puts(&o, "    return _out;\n}\n");
@@ -1648,6 +1884,19 @@ static int rsx_fp_decompile_internal(
         if (!((s_shadow_mask >> u) & 1u) || ((tex_sep_mask >> u) & 1u)) continue;
         char tn[24], fn[1400];
         snprintf(tn, sizeof tn, tex_sep_mask ? "rsx_tex%u" : "rsx_tex[%u]", u);
+        if ((s_shadow_sampler >> u) & 1u) {
+            /* The sampler makes the comparison (RSX_FP_SHADOW_SAMPLER) and mixes the four results. One step of a
+             * 24-bit depth towards passing where an equal depth passes: a receiver that is the stored occluder is
+             * lit, as in the comparison of whole numbers below. */
+            const u32 f = s_shadow_func[u] & 7u;
+            snprintf(fn, sizeof fn,
+                "SamplerComparisonState rsx_scmp%u : register(s%u);\n"
+                "float4 rsx_shadow%u(float3 c) {\n"
+                "    return (float4)%s.SampleCmpLevelZero(rsx_scmp%u, c.xy, saturate(c.z)%s);\n"
+                "}\n", u, u, u, tn, u, f == 6u ? " - 5.96046e-08" : f == 3u ? " + 5.96046e-08" : "");
+            out_puts(&p, fn);
+            continue;
+        }
         const char* op = fp_shadow_op(s_shadow_func[u]);
         /* RSX_SHADOW_FORWARD=1: the GL order, "reference OP texel". The
          * default is the RSX's own, "texel OP reference" (RPCS3 builds its
@@ -1705,6 +1954,26 @@ static int rsx_fp_decompile_internal(
         const u32 o = s_texop[u];
         char fn[900]; int n = 0;
         n += snprintf(fn + n, sizeof fn - n, "float4 rsx_texop%u(float4 v) {\n", u);
+        if (g_rsx_fp_lean) {
+            /* The channels it converts, and no others. The expansion is a line: its rounding to whole 1/255ths is
+             * for a texel, and what arrives here is the filtered value between several. */
+            char g_ch[5], x_ch[5]; int gn = 0, xn = 0;
+            for (int i = 0; i < 4; i++) {
+                if ((o >> i) & 1u) g_ch[gn++] = "xyzw"[i];
+                if ((o >> (4 + i)) & 1u) x_ch[xn++] = "xyzw"[i];
+            }
+            g_ch[gn] = x_ch[xn] = '\0';
+            const char* const ty[5] = { "", "float", "float2", "float3", "float4" };
+            if (gn)
+                n += snprintf(fn + n, sizeof fn - n,
+                    "    %s e = max(v.%s, 0.0);\n"
+                    "    v.%s = (e > 0.04045) ? pow(e * 0.947867299 + 0.0521327014, 2.4) : e * 0.0773993808;\n",
+                    ty[gn], g_ch, g_ch);
+            if (xn)
+                n += snprintf(fn + n, sizeof fn - n,
+                    (o & 0x100u) ? "    v.%s = v.%s * 2.00003052 - 1.00003052;\n"
+                                 : "    v.%s = v.%s * 2.00787402 - 1.00787402;\n", x_ch, x_ch);
+        } else {
         if (o & 0xFu)
             n += snprintf(fn + n, sizeof fn - n,
                 "    float4 lin = lerp(v / 12.92, pow(max((v + 0.055) / 1.055, 0.0), 2.4), step(0.04045, v));\n"
@@ -1719,6 +1988,7 @@ static int rsx_fp_decompile_internal(
             n += snprintf(fn + n, sizeof fn - n,
                 "    v = lerp(v, ex, float4(%u.0, %u.0, %u.0, %u.0));\n",
                 (o >> 4) & 1u, (o >> 5) & 1u, (o >> 6) & 1u, (o >> 7) & 1u);
+        }
         snprintf(fn + n, sizeof fn - n, "    return v;\n}\n");
         out_puts(&p, fn);
     }

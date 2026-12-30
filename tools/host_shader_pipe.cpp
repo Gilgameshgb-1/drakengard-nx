@@ -394,6 +394,48 @@ static int compile_hlsl_str(gpu_sc_stage stage, const std::string& hlsl, const c
     return compile_hlsl_str_layout(stage, hlsl, name, make_rsx_layout(), emit_dksh, mul_zero, out_bytes, err_out);
 }
 
+/* The multiply rule as Maxwell's FMZ mode: rsx_deko3d_backend.c's de_vs_fmz, to the byte (the text is the key). */
+static bool de2_vs_fmz(char* hlsl) {
+    static const char rule[] = "float vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }";
+    static const char fmz[]  = "float vp_mul1(float a, float b) { return a * b; }   /* FMZ */";
+    const char* e = std::getenv("DRK_VS_FMZ");
+    char* at = e && *e == '0' ? nullptr : std::strstr(hlsl, rule);
+    if (!at) return false;
+    std::memcpy(at, fmz, sizeof fmz - 1);
+    std::memmove(at + sizeof fmz - 1, at + sizeof rule - 1, std::strlen(at + sizeof rule - 1) + 1);
+    return true;
+}
+
+/* A program of several colours for one target: rsx_deko3d_backend.c's de_ps_one, to the byte (the text is the key). */
+static bool de2_ps_one(std::string& t) {
+    if (t.find("    float4 t1 : SV_TARGET1;\n") == std::string::npos) return false;
+    for (int k = 1; k < 4; k++) {
+        char line[96];
+        std::snprintf(line, sizeof line, "    float4 t%d : SV_TARGET%d;\n", k, k);
+        size_t at = t.find(line);
+        if (at == std::string::npos) break;
+        t.erase(at, std::strlen(line));
+        std::snprintf(line, sizeof line, "    _out.t%d = (_o%d == _o%d) ? _o%d : (float4)0;\n", k, k, k, k);
+        at = t.find(line);
+        if (at == std::string::npos) return false;
+        t.erase(at, std::strlen(line));
+    }
+    return true;
+}
+
+/* A pixel line's variant after a tab, what the engine sets for a unit: s<unit>:<func> a shadow map's comparison (8 more:
+ * the sampler makes it), e<unit>:<hex> texel operations (gamma, expansion). */
+static void de2_variant(const char* v) {
+    u8 func[16] = {}; u32 ops[16] = {}, shadow = 0, texop = 0;
+    for (; v && *v; v = std::strchr(v, ' ') ? std::strchr(v, ' ') + 1 : nullptr) {
+        unsigned u = 0, x = 0;
+        if (std::sscanf(v, "s%u:%u", &u, &x) == 2 && u < 16) { shadow |= 1u << u; func[u] = (u8)x; }
+        else if (std::sscanf(v, "e%u:%x", &u, &x) == 2 && u < 16) { texop |= 1u << u; ops[u] = x; }
+    }
+    rsx_fp_set_shadow_units(shadow, shadow ? func : nullptr);
+    rsx_fp_set_texel_ops(texop ? ops : nullptr);
+}
+
 static int run_de2_batch(const char* stage_str, const char* list_path, const char* out_dir) {
     const bool is_ps = std::strcmp(stage_str, "ps") == 0;
     const bool is_vs = std::strcmp(stage_str, "vs") == 0;
@@ -404,6 +446,9 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
 
     std::filesystem::create_directories(out_dir);
     const gpu_layout_desc layout = make_de2_layout();
+    const char* const c0 = std::getenv("DRK_DE2_CTRL0");   /* 0: only programs that export 32-bit registers */
+    const bool ctrl0 = !(c0 && *c0 == '0');
+    const bool names = std::getenv("DRK_DE2_NAMES") != nullptr;   /* say what each line makes, compile nothing */
     std::vector<uint8_t> pad(RSX_FP_MAX_BYTES, 0);
     std::vector<char> hlsl_buf(1 << 20);
     std::unordered_set<uint64_t> seen_keys;
@@ -414,6 +459,8 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty()) continue;
 
+        std::string variant;
+        if (const size_t tab = line.find('\t'); tab != std::string::npos) { variant = line.substr(tab + 1); line.resize(tab); }
         std::ifstream f(line, std::ios::binary);
         if (!f) { fail++; continue; }
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -427,18 +474,23 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
             const int sat_a = (sh == 0x1a9b74dc1afc2a84ull) ? 1 : 0;
 
             for (uint32_t ctrl : { 0x40u, 0x00u }) {
-                rsx_fp_set_texel_ops(nullptr);
-                rsx_fp_set_shadow_units(0, nullptr);
+                if (!ctrl && !ctrl0) break;
+                de2_variant(variant.c_str());
                 rsx_fp_set_unnorm_units(0, nullptr);
                 rsx_fp_set_saturate_alpha(sat_a);
                 uint32_t nconst = 0;
                 const int n = rsx_fp_decompile_buffered_ex(pad.data(), RSX_FP_MAX_BYTES, ctrl, 0,
                                                            hlsl_buf.data(), (uint32_t)hlsl_buf.size(), &nconst);
                 rsx_fp_set_saturate_alpha(0);
+                de2_variant(nullptr);
                 if (n <= 0) { if (ctrl == 0x40u) fail++; continue; }
 
-                const size_t hlen = std::strlen(hlsl_buf.data());
-                const uint64_t key = de2_cache_key(GPU_SC_PS, hlsl_buf.data(), hlen);
+                std::string text(hlsl_buf.data());
+                for (int one = 0; one < 2; one++) {   /* the program, then with its first colour alone */
+                if (one && !de2_ps_one(text)) break;
+                const size_t hlen = text.size();
+                const uint64_t key = de2_cache_key(GPU_SC_PS, text.c_str(), hlen);
+                if (names) { std::printf("%016llx.dksh\t%d\t%s\t%s\n", (unsigned long long)key, one, line.c_str(), variant.c_str()); continue; }
                 if (!seen_keys.insert(key).second) { skip++; continue; }
 
                 char fname[64];
@@ -448,13 +500,14 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
 
                 std::vector<uint8_t> dksh;
                 std::string err;
-                if (compile_hlsl_str_layout(GPU_SC_PS, std::string(hlsl_buf.data(), hlen), fname,
+                if (compile_hlsl_str_layout(GPU_SC_PS, text, fname,
                                             layout, true, false, dksh, err) == 0) {
                     std::ofstream ofs(outp, std::ios::binary);
                     ofs.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
                     if (ofs) ok++; else fail++;
                 } else {
                     fail++;
+                }
                 }
             }
         } else {
@@ -476,6 +529,7 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
             const int n = rsx_vp_decompile_compact_ex(w.data(), vlen,
                                                       0, imask, hlsl_buf.data(), static_cast<uint32_t>(hlsl_buf.size()));
             if (n <= 0) { fail++; continue; }
+            const bool fmz = de2_vs_fmz(hlsl_buf.data());
             const size_t hlen = std::strlen(hlsl_buf.data());
             const uint64_t key = de2_cache_key(GPU_SC_VS, hlsl_buf.data(), hlen);
             if (!seen_keys.insert(key).second) { skip++; continue; }
@@ -488,7 +542,7 @@ static int run_de2_batch(const char* stage_str, const char* list_path, const cha
             std::vector<uint8_t> dksh;
             std::string err;
             if (compile_hlsl_str_layout(GPU_SC_VS, std::string(hlsl_buf.data(), hlen), fname,
-                                        layout, true, false, dksh, err) == 0) {
+                                        layout, true, fmz, dksh, err) == 0) {
                 std::ofstream ofs(outp, std::ios::binary);
                 ofs.write(reinterpret_cast<const char*>(dksh.data()), static_cast<std::streamsize>(dksh.size()));
                 if (ofs) ok++; else fail++;

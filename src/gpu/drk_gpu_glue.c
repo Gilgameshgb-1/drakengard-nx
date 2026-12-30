@@ -47,7 +47,7 @@ unsigned nx_port_flips(void)
 int g_dk_trace_armed = 0;
 
 /* Minimal 5x7 uppercase/digit/punctuation bitmap glyphs for "COMPILING SHADERS (N)". */
-static const uint8_t* notice_glyph(char ch)
+const uint8_t* nx_notice_glyph(char ch)
 {
     static const uint8_t g_space[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00};
     static const uint8_t g_lp[7]    = {0x04,0x08,0x10,0x10,0x10,0x08,0x04};
@@ -124,7 +124,7 @@ int nx_notice_draw(uint32_t* px, uint32_t pitch, uint32_t cap, uint32_t screen_h
         }
     }
     for (int i = 0; i < len; i++) {
-        const uint8_t* gl = notice_glyph(text[i]);
+        const uint8_t* gl = nx_notice_glyph(text[i]);
         const uint32_t gx = pad_x + (uint32_t)i * 6u * scale;
         for (uint32_t row = 0; row < 7u; row++) {
             const uint8_t bits = gl[row];

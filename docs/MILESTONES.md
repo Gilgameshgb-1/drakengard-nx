@@ -91,7 +91,7 @@ This document tracks all development milestones from Phase 1 harness bootstrappi
 ---
 
 ## M4: Input, Audio, Video, Saves (`gamedata/`) & Full In-Game Boot
-**Status**: Planned
+**Status**: In progress. Title screen, movies, controls, sound and saving work on a console, and the first two missions have been played to the end (2026-12-30).
 
 ### Scope
 - **`src/input/`**: Map `libnx` `PadState` (Pro Controller / Joy-Con) to `cellPad` DualShock 3 layout (including Sixaxis motion fallback if required by UE3/dod3).
@@ -105,7 +105,7 @@ This document tracks all development milestones from Phase 1 harness bootstrappi
 ---
 
 ## M5: Performance Profiling, UE3/Switch Memory Tuning & Stability
-**Status**: Planned
+**Status**: In progress. Battles run at about 26 FPS on average on a stock-GPU handheld (2026-12-30); `PROJECT-LOG.md` has the measurements.
 
 ### Scope
 - Profile CPU hotspots (PPU lifted hot functions, SPU jobs, UE3 render thread vs game thread across 3 vs 4 Cortex-A57 cores, `-mtp=tpidr_el0` on worker threads, LTO / PGO / native `decomp/` expansion).

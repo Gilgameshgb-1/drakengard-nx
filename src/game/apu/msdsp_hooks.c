@@ -29,6 +29,11 @@
  * own under round toward zero, as the SPU regions do, else the SPU helpers
  * (spu_fm/spu_fa).
  *
+ * On the Switch (AArch64) the loops run in NEON over whole stretches, by
+ * apu/msdsp_neon.h, and by the code here where that cannot say (an index
+ * wraps, a value past the host's range). DOD3_MSDSP_NEON=0 leaves it all to
+ * the code here.
+ *
  * DOD3_MSDSP_NATIVE=0 turns the hooks off (as does DOD3_SPU_NATIVE=0).
  * DOD3_SPU_NATIVE_CHECK=1 runs each hooked loop from the same state with the
  * hook and without it, to its exit, compares every register, the whole local
@@ -352,6 +357,23 @@ static inline uint32_t bq_add(uint32_t a, uint32_t b, uint32_t csr)
     return w;
 }
 
+/* The loops in NEON need the late reverb's stage and the word accesses above. */
+typedef struct {
+    u128 idx, prev;
+    uint32_t base;
+    u128 len, past;
+} late_stage;
+#if defined(__aarch64__) && defined(MSD_RZ) && defined(SPU_LS_FAST)
+#include "msdsp_neon.h"
+#define MSD_NEON 1
+static int neon_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("DOD3_MSDSP_NEON"); on = !(e && e[0] == '0') && !biquad_fast(); }
+    return on;
+}
+#endif
+
 /* 0x39350: state in the array at sp+0x70. Every sample before the last. */
 static void biquad_a_forward(spu_context* ctx)
 {
@@ -363,6 +385,13 @@ static void biquad_a_forward(spu_context* ctx)
     uint32_t out = rd32(ls, sp + 0x80), in = rd32(ls, sp + 0x90);
     if ((c | s | out | in) & 3u) return;          /* the lifted code then */
     const uint32_t csr = biquad_fast() ? 0 : rz_begin();
+#if MSD_NEON
+    if (neon_on() && i >= 0 && biquad_neon(ls, c, s, in, out, (uint32_t)(511 - i))) {
+        in += 4u * (uint32_t)(511 - i);
+        out += 4u * (uint32_t)(511 - i);
+        i = 511;
+    }
+#endif
     for (; i < 511; i++) {
         uint32_t t, y;
         y = bq_mul(rd32(ls, c), rd32(ls, in), csr);
@@ -399,6 +428,13 @@ static void biquad_b_forward(spu_context* ctx)
     uint32_t out = rd32(ls, sp + 0x80), in = rd32(ls, sp + 0x90);
     if ((c | out | in) & 3u) return;
     const uint32_t csr = biquad_fast() ? 0 : rz_begin();
+#if MSD_NEON
+    if (neon_on() && j >= 0 && biquad_neon(ls, c, st, in, out, (uint32_t)(511 - j))) {
+        in += 4u * (uint32_t)(511 - j);
+        out += 4u * (uint32_t)(511 - j);
+        j = 511;
+    }
+#endif
     for (; j < 511; j++) {
         uint32_t t, y;
         y = bq_mul(rd32(ls, c), rd32(ls, in), csr);
@@ -516,19 +552,15 @@ static inline u128 step_wrap(u128 r, u128 lim)
     }
     return r;
 }
-static void reverb_forward(spu_context* ctx)
+static void reverb_run(spu_context* ctx, uint32_t left, uint32_t csr)   /* `left` samples */
 {
     uint8_t* ls = ctx->ls;
     u128* const g = ctx->gpr;
-    const int32_t n = (int32_t)g[36]._u32[0], c = (int32_t)g[35]._u32[0];
-    if (n - c < 2 || !reverb_masks_ok(ctx)) return;   /* one sample or none (or a count past n): the lifted code */
     const uint32_t base = g[28]._u32[0], oB = g[33]._u32[0], oC = g[32]._u32[0], oD = g[31]._u32[0];
     const uint32_t oF = g[30]._u32[0], oE = g[29]._u32[0];
-    if ((base | oB | oC | oD | oF | oE | g[27]._u32[0]) & 3u) return;
     const u128 k46 = g[46], k47 = g[47], k48 = g[48], k49 = g[49], k50 = g[50], k51 = g[51], lim17 = g[41], lim34 = g[45];
     u128 s1 = g[23], s2 = g[25], i17 = g[17], i34 = g[34], out = g[27], cnt = g[35];
-    const uint32_t csr = rz_begin();
-    for (int32_t left = n - c - 1; left > 0; left--) {
+    for (; left > 0; left--) {
         const uint32_t o = out._u32[0];
         const uint32_t aA = (i17._u32[0] << 2) + base + 0xC0, aB = (i17._u32[1] << 2) + base + oB;
         const uint32_t aC = (i17._u32[2] << 2) + base + oC, aD = (i17._u32[3] << 2) + base + oD;
@@ -557,8 +589,31 @@ static void reverb_forward(spu_context* ctx)
         i34 = step_wrap(i34, lim34);
         for (int l = 0; l < 4; l++) { out._u32[l] += 4; cnt._u32[l] += 1; }
     }
-    rz_end(csr);
     g[23] = s1; g[25] = s2; g[17] = i17; g[34] = i34; g[27] = out; g[35] = cnt;
+}
+static void reverb_forward(spu_context* ctx)
+{
+    u128* const g = ctx->gpr;
+    const int32_t n = (int32_t)g[36]._u32[0], c = (int32_t)g[35]._u32[0];
+    if (n - c < 2 || !reverb_masks_ok(ctx)) return;   /* one sample or none (or a count past n): the lifted code */
+    if ((g[28]._u32[0] | g[33]._u32[0] | g[32]._u32[0] | g[31]._u32[0] | g[30]._u32[0] | g[29]._u32[0] | g[27]._u32[0]) & 3u)
+        return;
+    uint32_t left = (uint32_t)(n - c - 1);
+    const uint32_t csr = rz_begin();
+#if MSD_NEON
+    if (neon_on() && !k_bad(g + 46, 6))
+        for (int miss = 0; left > 0 && miss < 32;) {
+            uint32_t m = reverb_neon(ctx, left);
+            if (!m) {
+                m = left < 4 ? left : 4;
+                reverb_run(ctx, m, csr);
+                miss++;
+            }
+            left -= m;
+        }
+#endif
+    reverb_run(ctx, left, csr);
+    rz_end(csr);
 }
 
 /* 0x37218: a two-coefficient recursive filter (k21, k20 in r21, r20; its state in r17 and r18), three samples a pass
@@ -695,11 +750,6 @@ static int late_masks_ok(const spu_context* ctx)
             if (ctx->gpr[reg[k]]._u32[l] != m[k][l]) return 0;
     return 1;
 }
-typedef struct {
-    u128 idx, prev;
-    uint32_t base;
-    u128 len, past;
-} late_stage;
 /* One stage: its four reads, the smoothing, its four writes; returns what goes on, keeps what it read. */
 static inline u128 late_stage_run(uint8_t* ls, late_stage* st, u128 x, u128 h, u128 k68, u128 k69, u128 k70, uint32_t csr)
 {
@@ -735,7 +785,21 @@ static void late_forward(spu_context* ctx)
     };
     u128 io = g[63], src = g[67], cnt = g[79];
     const uint32_t csr = rz_begin();
+#if MSD_NEON
+    int neon = neon_on() ? 32 : 0;   /* the runs that may fail before it is left alone */
+    { const u128 k[5] = { h, k68, k69, k70, k91 }; if (k_bad(k, 5)) neon = 0; }
+#endif
     for (uint32_t n = left - 1; n > 0; n--) {
+#if MSD_NEON
+        if (neon > 0) {
+            const uint32_t m = late_neon(ls, st, io._u32[0], src._u32[0], n, h, k68, k69, k70, k91);
+            for (int l = 0; l < 4; l++) { io._u32[l] += 16 * m; src._u32[l] += 16 * m; cnt._u32[l] += m; }
+            n -= m;
+            if (!n) break;
+            if (m) { n++; continue; }
+            neon--;
+        }
+#endif
         const uint32_t o = io._u32[0], q = src._u32[0];
         u128 x = lanes4(rd32(ls, o), rd32(ls, o + 4), rd32(ls, o + 8), rd32(ls, o + 12));
         for (int k = 0; k < 4; k++) x = late_stage_run(ls, &st[k], x, h, k68, k69, k70, csr);
@@ -780,7 +844,21 @@ static void fir3_forward(spu_context* ctx)
     const uint32_t in = g[24]._u32[0], out = g[12]._u32[0];
     u128 prev = g[9], off = g[7], cnt = g[8];
     const uint32_t csr = rz_begin();
+#if MSD_NEON
+    int neon = neon_on() ? 8 : 0;
+    { const u128 k[3] = { k11, k10, k13 }; if (k_bad(k, 3)) neon = 0; }
+#endif
     for (uint32_t n = passes - 1; n > 0; n--) {
+#if MSD_NEON
+        if (neon > 0) {
+            const uint32_t m = fir3_neon(ctx->ls, off._u32[0] + in, off._u32[0] + out, n, &prev, k11, k10, k13, m15, m14);
+            for (int l = 0; l < 4; l++) { off._u32[l] += 16 * m; cnt._u32[l] += m; }
+            n -= m;
+            if (!n) break;
+            if (m) { n++; continue; }
+            neon--;
+        }
+#endif
         const u128 x = spu_ls_read128(ctx, off._u32[0] + in);
         const u128 y = hfma(spu_shufb(x, prev, m14), k13, hfma(spu_shufb(x, prev, m15), k10, hfm(x, k11, csr), csr), csr);
         prev = x;
@@ -884,6 +962,26 @@ static inline void ring8_math(const u128 tap[8], const u128 k[8], u128 k44, u128
     *o20 = hfma(v, k62, hfm(y, k63, csr), csr);
     *o19 = hfm(v, k65, csr);
 }
+#if MSD_NEON
+/* o[0..n]: v, and v after each of n steps of one more, modulo d */
+static void ring_steps(u128 v, u128 d, uint32_t n, u128* o)
+{
+    uint32x4_t x, m;
+    memcpy(&x, &v, 16);
+    memcpy(&m, &d, 16);
+    o[0] = v;
+    if (vminvq_u32(vandq_u32(vcltq_u32(x, m), vcltq_u32(m, vdupq_n_u32(0x40000000u))))) {
+        const uint32x4_t one = vdupq_n_u32(1);
+        for (uint32_t j = 1; j <= n; j++) {
+            x = vaddq_u32(x, one);
+            x = vminq_u32(x, vsubq_u32(x, m));     /* less d where not below it */
+            memcpy(&o[j], &x, 16);
+        }
+        return;
+    }
+    for (uint32_t j = 1; j <= n; j++) o[j] = ring_mod(spu_a(o[j - 1], lanes4(1, 1, 1, 1)), d);
+}
+#endif
 static void ring8_forward(spu_context* ctx)
 {
     u128* const g = ctx->gpr;
@@ -899,7 +997,41 @@ static void ring8_forward(spu_context* ctx)
     u128 ia = g[33], ib = g[32], slot = g[28], idx2 = g[42], cnt = g[30], in = g[19], out = g[20];
     const u128 one = lanes4(1, 1, 1, 1);
     const uint32_t csr = rz_begin();
+#if MSD_NEON
+    int neon = neon_on() && !k_bad(k, 8) ? 32 : 0;
+    raw16 mask[8];
+    { const u128 kk[4] = { k44, k62, k63, k65 }; if (k_bad(kk, 4)) neon = 0; }
+    for (int t = 0; t < 8 && neon; t++) {   /* the masks: no constants in them, and not in what the loop writes */
+        const uint32_t at = mask_at[t] & ~15u, all = 16 * passes;
+        if (!mask_raw(spu_ls_read128(ctx, at), &mask[t]) || !ls_run(in._u32[0] & ~15u, all) || !ls_run(out._u32[0] & ~15u, all) ||
+            !apart(at, 16, in._u32[0] & ~15u, all) || !apart(at, 16, out._u32[0] & ~15u, all)) neon = 0;
+    }
+#endif
     for (uint32_t n = passes - 1; n > 0; n--) {
+#if MSD_NEON
+        if (neon > 0) {
+            const uint32_t most = n < RUN_MAX ? n : RUN_MAX;
+            uint32_t slots[RUN_MAX], lo = 0xFFFFFFFFu, hi = 0;
+            u128 sv[RUN_MAX + 1], xv[RUN_MAX + 1];
+            ring_steps(slot, div, most, sv);
+            ring_steps(idx2, div, most, xv);
+            for (uint32_t j = 0; j < most; j++) {
+                slots[j] = sv[j]._u32[0];
+                if (slots[j] < lo) lo = slots[j];
+                if (slots[j] > hi) hi = slots[j];
+            }
+            uint32_t m = hi <= SPU_LS_SIZE / 16;
+            for (int t = 0; t < 8 && m; t++) m = apart(mask_at[t] & ~15u, 16, (ring & ~15u) + 16 * lo, 16 * (hi - lo + 1));
+            if (m) m = ring8_neon(ctx->ls, ring, &ia, &ib, lim, slots, most, prev, mask, in._u32[0], out._u32[0], k, k44, k62, k63, k65);
+            slot = sv[m];
+            idx2 = xv[m];
+            for (int l = 0; l < 4; l++) { cnt._u32[l] += m; in._u32[l] += 16 * m; out._u32[l] += 16 * m; }
+            n -= m;
+            if (!n) break;
+            if (m) { n++; continue; }
+            neon--;
+        }
+#endif
         ia = step_wrap(ia, lim);
         ib = step_wrap(ib, lim);
         spu_ls_write128(ctx, (slot._u32[0] << 4) + ring, spu_ls_read128(ctx, in._u32[0]));

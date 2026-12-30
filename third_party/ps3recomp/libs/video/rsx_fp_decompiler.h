@@ -128,6 +128,14 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
 typedef struct { u32 instrs, prec[4], exp_tex; } rsx_fp_decompile_stats;
 extern rsx_fp_decompile_stats g_rsx_fp_stats;
 void rsx_fp_set_shadow_units(u32 mask, const u8* funcs);
+/* In funcs[u]: the unit's sampler compares ("texel FUNC reference", linear,
+ * clamped to the edge), so the program asks for one comparison where it
+ * otherwise fetches four depths, compares and mixes them itself. For LESS,
+ * LEQUAL, GREATER and GEQUAL. */
+#define RSX_FP_SHADOW_SAMPLER 8u
+/* The clamps that can change nothing are left out of the text (RSX_FP_LEAN,
+ * 1 unless set; -1 until the first program). */
+extern int g_rsx_fp_lean;
 /* Unnormalised units for the NEXT decompile call: bit u of mask means unit u's
  * texture carries RSX_TEX_FMT_UNNORM (addressed in texels) and dim[u] is its
  * {width, height, depth}, so every sample of it scales the coordinate by
